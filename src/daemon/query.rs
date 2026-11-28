@@ -3973,6 +3973,16 @@ pub async fn q_favorites(
     }))
 }
 
+/// 查询表情包、最近使用、收藏和自定义表情元数据。
+pub async fn q_emoticons(db: &DbCache, limit: usize) -> Result<Value> {
+    let path = db
+        .get("emoticon/emoticon.db")
+        .await?
+        .context("找不到 emoticon.db，请确认微信数据目录和密钥")?;
+    tokio::task::spawn_blocking(move || super::emoticon::query_emoticon_db(&path, limit))
+        .await?
+}
+
 /// 聊天统计：消息总数、类型分布、发言排行、24小时分布
 pub async fn q_stats(
     db: &DbCache,

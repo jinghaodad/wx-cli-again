@@ -40,6 +40,7 @@ npx skills add botiverse/wx-cli -g
 - **毫秒级响应** — 后台 daemon 持久缓存解密数据库，mtime 不变则复用
 - **AI 友好** — `history` / `search` / `sessions` / `new-messages` / `stats` / `attachments` 默认返回 `{..., meta}` wrapper，agent 能直接消费 freshness / source 信息
 - **完全本地** — 数据不出本机，实时解密，无需全量预解密
+- **表情元数据** — `emoticons` 查询表情包、自定义表情、收藏和最近使用记录
 
 ---
 
@@ -57,7 +58,7 @@ cargo build --release
 # 安装到用户 PATH（覆盖旧版）
 mkdir -p ~/.local/bin
 cp target/release/wx ~/.local/bin/wx
-wx --version   # 应显示当前 Cargo.toml 版本，如 0.6.3
+wx --version   # 应显示当前 Cargo.toml 版本，如 0.7.0
 ```
 
 Windows：
@@ -75,6 +76,24 @@ cargo build --release
 git pull
 cargo build --release
 cp target/release/wx ~/.local/bin/wx
+```
+
+### Headless Linux + Docker
+
+在无图形 Linux 主机上让 wx-cli 与微信容器协作运行，请使用
+[Linux sidecar 部署与使用规范](docs/linux-sidecar-operations.md)。该方案包含：
+
+- WeChat 容器与 wx-cli sidecar 的系统组成
+- `/data/wechat` 与 `/data/wx-cli-again` 分离的本地存储规范
+- 项目目录内 Rust 工具链与 release 构建
+- `CAP_SYS_PTRACE`、共享 PID namespace 和只读数据挂载
+- 日常查询、导出、升级、回滚与排障
+
+仓库提供：
+
+```bash
+sudo scripts/wx-linux-sidecar.sh doctor --json
+sudo scripts/wx-linux-sidecar.sh sessions --json
 ```
 
 <details>
@@ -311,7 +330,7 @@ wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 V2 image key 提取：
 - **macOS**：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）；xor_key = `uin & 0xff`，**不是硬编码 0x88**
 - **Windows**：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
-- **Linux**：上游空白，遇到 V2 .dat 会报 unsupported
+- **Linux**：扫描 `wechat`/`weixin` 进程内存，匹配 `[A-Za-z0-9]{32|16}` 候选并按 V2 template 反验；需要 `CAP_SYS_PTRACE`
 
 ### 联系人 & 群组
 
@@ -337,6 +356,22 @@ wx favorites --type image             # 按类型筛选（text/image/article/car
 wx favorites --query "关键词"         # 搜索收藏内容
 wx stats "AI群"                       # 聊天统计
 wx stats "AI群" --since 2026-01-01   # 指定时间范围
+```
+
+### 表情与表情包
+
+```bash
+wx emoticons --json
+wx emoticons -n 100
+```
+
+返回已安装表情包、文件数量、最近使用、收藏、自定义表情和非商店表情的元数据。
+为安全起见不会输出原始 AES key、授权 key 或二进制资源。
+
+聊天中的 sticker 消息仍使用：
+
+```bash
+wx history "AI群" --type sticker --json
 ```
 
 ### 导出

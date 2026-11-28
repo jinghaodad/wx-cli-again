@@ -15,7 +15,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Memory::{
     VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_NOACCESS, PAGE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READWRITE,
     PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
@@ -23,9 +23,8 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, 
 use crate::config;
 
 use super::{
-    ascii_alnum_candidates, attach_root_for_db_dir, configured_db_dir_for_wxid,
-    derive_xor_key_from_v2_dat, find_v2_template_ciphertexts, verify_aes_key, ImageKeyMaterial,
-    ImageKeyProvider,
+    attach_root_for_db_dir, configured_db_dir_for_wxid, derive_xor_key_from_v2_dat,
+    find_v2_template_ciphertexts, scan_candidate_buffer, ImageKeyMaterial, ImageKeyProvider,
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -199,28 +198,6 @@ fn scan_region(
     }
 
     Ok(None)
-}
-
-fn scan_candidate_buffer(
-    buf: &[u8],
-    templates: &[[u8; 16]],
-    seen: &mut HashSet<[u8; 16]>,
-) -> Option<[u8; 16]> {
-    for candidate in ascii_alnum_candidates(buf, 32) {
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&candidate[..16]);
-        if seen.insert(key) && verify_aes_key(&key, templates) {
-            return Some(key);
-        }
-    }
-    for candidate in ascii_alnum_candidates(buf, 16) {
-        let mut key = [0u8; 16];
-        key.copy_from_slice(candidate);
-        if seen.insert(key) && verify_aes_key(&key, templates) {
-            return Some(key);
-        }
-    }
-    None
 }
 
 fn is_candidate_page(protect: u32) -> bool {

@@ -55,11 +55,13 @@ pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
     }
     #[cfg(target_os = "windows")]
     {
-        return Some(Box::new(windows::WindowsImageKeyProvider::from_current_config()));
+        return Some(Box::new(
+            windows::WindowsImageKeyProvider::from_current_config(),
+        ));
     }
     #[cfg(target_os = "linux")]
     {
-        return Some(Box::new(linux::LinuxImageKeyProvider));
+        return Some(Box::new(linux::LinuxImageKeyProvider::from_current_config()));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -67,7 +69,10 @@ pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
     }
 }
 
-pub(crate) fn configured_db_dir_for_wxid(configured_db_dir: &Path, requested_wxid: &str) -> PathBuf {
+pub(crate) fn configured_db_dir_for_wxid(
+    configured_db_dir: &Path,
+    requested_wxid: &str,
+) -> PathBuf {
     if requested_wxid.trim().is_empty() {
         return configured_db_dir.to_path_buf();
     }
@@ -239,6 +244,33 @@ pub(crate) fn ascii_alnum_candidates<'a>(buf: &'a [u8], len: usize) -> Vec<&'a [
         .collect()
 }
 
+/// Test alphanumeric process-memory candidates against V2 template ciphertexts.
+///
+/// Windows stores a 16 or 32 byte key in `Weixin.exe`; Linux uses the same
+/// candidate-validation strategy against the `wechat` process. Keeping the
+/// validation here prevents the platform scanners from drifting apart.
+pub(crate) fn scan_candidate_buffer(
+    buf: &[u8],
+    templates: &[[u8; 16]],
+    seen: &mut HashSet<[u8; 16]>,
+) -> Option<[u8; 16]> {
+    for candidate in ascii_alnum_candidates(buf, 32) {
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&candidate[..16]);
+        if seen.insert(key) && verify_aes_key(&key, templates) {
+            return Some(key);
+        }
+    }
+    for candidate in ascii_alnum_candidates(buf, 16) {
+        let mut key = [0u8; 16];
+        key.copy_from_slice(candidate);
+        if seen.insert(key) && verify_aes_key(&key, templates) {
+            return Some(key);
+        }
+    }
+    None
+}
+
 fn collect_templates_with_suffix(
     dir: &Path,
     suffix: &str,
@@ -318,7 +350,9 @@ fn regex32() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid};
+    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid, scan_candidate_buffer};
+    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+    use std::collections::HashSet;
 
     #[test]
     fn regex_candidates_respect_boundaries() {
@@ -338,5 +372,28 @@ mod tests {
         assert_eq!(normalize_wxid("wxid_abc_def"), "wxid_abc");
         assert_eq!(normalize_wxid("your_wxid_a1b2"), "your_wxid");
         assert!(same_wxid("your_wxid_a1b2", "your_wxid"));
+    }
+
+    #[test]
+    fn candidate_buffer_requires_a_valid_v2_template() {
+        let key = *b"0123456789ABCDef";
+        let plaintext = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01,
+        ];
+        let cipher = aes::Aes128::new((&key).into());
+        let mut block = GenericArray::clone_from_slice(&plaintext);
+        cipher.encrypt_block(&mut block);
+        let template: [u8; 16] = block.into();
+
+        let mut buffer = b"prefix ".to_vec();
+        buffer.extend_from_slice(&key);
+        buffer.extend_from_slice(b" suffix");
+        let mut seen = HashSet::new();
+
+        assert_eq!(
+            scan_candidate_buffer(&buffer, &[template], &mut seen),
+            Some(key)
+        );
     }
 }

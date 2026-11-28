@@ -65,9 +65,15 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
 
 fn run_checks() -> Vec<Check> {
     let mut out = Vec::new();
+    let cfg = config::load_config().ok();
 
     // WeChat process
-    let wechat_pid = find_wechat_pid();
+    let wechat_pid = cfg
+        .as_ref()
+        .map(|cfg| cfg.wechat_process.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .and_then(find_process_pid)
+        .or_else(find_default_wechat_pid);
     out.push(Check {
         name: "WeChat 进程".into(),
         ok: wechat_pid.is_some(),
@@ -151,7 +157,6 @@ fn run_checks() -> Vec<Check> {
     }
 
     // config
-    let cfg = config::load_config().ok();
     out.push(Check {
         name: "config.json".into(),
         ok: cfg.is_some(),
@@ -338,8 +343,9 @@ fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
     }
 }
 
-fn find_wechat_pid() -> Option<u32> {
-    let out = Command::new("pgrep").args(["-x", "WeChat"]).output().ok()?;
+#[cfg(unix)]
+fn find_process_pid(name: &str) -> Option<u32> {
+    let out = Command::new("pgrep").args(["-x", name]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -349,6 +355,37 @@ fn find_wechat_pid() -> Option<u32> {
         .trim()
         .parse()
         .ok()
+}
+
+#[cfg(windows)]
+fn find_process_pid(name: &str) -> Option<u32> {
+    let out = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {name}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .to_string();
+    let mut fields = first.split("\",\"");
+    fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn find_default_wechat_pid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    const NAMES: &[&str] = &["wechat", "weixin"];
+    #[cfg(target_os = "macos")]
+    const NAMES: &[&str] = &["WeChat", "Weixin"];
+    #[cfg(windows)]
+    const NAMES: &[&str] = &["Weixin.exe", "WeChat.exe"];
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    const NAMES: &[&str] = &["wechat"];
+
+    NAMES.iter().find_map(|name| find_process_pid(name))
 }
 
 fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {

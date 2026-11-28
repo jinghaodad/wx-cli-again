@@ -17,6 +17,13 @@ run_hook.bat
 
 # Rust
 target/
+.cargo/
+.rustup/
+bin/
+
+# Local Linux sidecar state
+runtime/
+exports/
 
 # Python
 __pycache__/

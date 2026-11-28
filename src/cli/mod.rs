@@ -3,6 +3,7 @@ pub mod biz_articles;
 pub mod contacts;
 pub mod daemon_cmd;
 pub mod doctor;
+pub mod emoticons;
 pub mod export;
 pub mod extract;
 pub mod favorites;
@@ -211,6 +212,15 @@ enum Commands {
         /// 内容关键词搜索
         #[arg(short = 'q', long)]
         query: Option<String>,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看表情包、自定义表情、收藏和最近使用元数据
+    Emoticons {
+        /// 每类返回数量
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -578,6 +588,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             query,
             json,
         } => favorites::cmd_favorites(limit, fav_type, query, json),
+        Commands::Emoticons { limit, json } => emoticons::cmd_emoticons(
+            limit,
+            OutputOpts {
+                json,
+                with_meta: false,
+                debug_source: false,
+            },
+        ),
         Commands::SnsNotifications {
             limit,
             since,

@@ -108,6 +108,11 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         query: Option<String>,
     },
+    /// 表情包、自定义表情、收藏和最近使用元数据
+    Emoticons {
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
     /// 朋友圈互动通知（点赞 + 评论）
     SnsNotifications {
         #[serde(default = "default_limit_50")]

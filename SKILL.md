@@ -1,6 +1,6 @@
 ---
 name: wx-cli
-description: "wx-cli — 从本地微信数据库查询聊天记录、联系人、会话、收藏等。用户提到微信聊天记录、联系人、消息历史、群成员、收藏内容时，使用此 skill 安装并调用 wx-cli。"
+description: "wx-cli — 从本地微信数据库查询聊天记录、联系人、会话、收藏、图片附件和表情元数据。用户提到微信聊天记录、联系人、消息历史、群成员、收藏、图片或表情包时，使用此 skill 安装并调用 wx-cli。"
 ---
 
 # wx-cli
@@ -13,6 +13,7 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 - 微信群成员
 - 微信群昵称 / 群名片
 - 微信收藏
+- 微信表情包 / 表情元数据
 - wechat history / messages / contacts
 - wx-cli
 - 帮我看看微信里
@@ -87,6 +88,10 @@ sudo wx key extract --hook-seconds 90
 ```bash
 sudo wx init
 ```
+
+Docker 微信环境请使用仓库中的 `scripts/wx-linux-sidecar.sh`，并遵循
+[Linux sidecar 部署与使用规范](docs/linux-sidecar-operations.md)。Linux 取密钥和
+图片 V2 key 需要 sidecar 共享微信 PID namespace 且授予 `CAP_SYS_PTRACE`。
 
 ### Windows（管理员 PowerShell）
 
@@ -234,6 +239,19 @@ wx sns-search "婚礼" --user "李四" --since 2023-01-01 -n 50
 
 > 只保存你本地刷到过的朋友圈（微信 app 按需下载）。没刷到过的帖子不在本地，任何命令都拿不到。
 
+### 表情与表情包
+
+```bash
+# 表情包、最近使用、收藏、自定义和非商店表情元数据
+wx emoticons --json
+
+# 只筛选聊天里的 sticker 消息
+wx history "AI群" --type sticker --json
+```
+
+`emoticons` 不输出原始 AES key、授权 key 或二进制资源。Unicode emoji 属于文本；
+sticker 消息和表情包元数据是不同数据类别。资产本体未必已经下载到本地。
+
 ### 公众号文章
 
 公众号的文章推送存在独立的 `biz_message_*.db` 分片，与普通 `message_0.db` 分开：
@@ -277,6 +295,10 @@ wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 ```
 
 `attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+
+Linux V2 图片 key 通过扫描 `wechat`/`weixin` 进程内存取得，调用 `wx extract` 的
+sidecar 必须具有 `CAP_SYS_PTRACE`。如果原图从未下载到本地 `.dat`，只能看到消息
+元数据，无法导出资源本体。
 
 `extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
 
