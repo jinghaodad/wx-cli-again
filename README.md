@@ -83,6 +83,9 @@ cp target/release/wx ~/.local/bin/wx
 在无图形 Linux 主机上让 wx-cli 与微信容器协作运行，请使用
 [Linux sidecar 部署与使用规范](docs/linux-sidecar-operations.md)。该方案包含：
 
+当前服务器的组件清单、存储布局和完整命令示例见
+[服务器环境、存储与使用规范](docs/server-environment-and-usage.md)。
+
 - WeChat 容器与 wx-cli sidecar 的系统组成
 - `/data/wechat` 与 `/data/wx-cli-again` 分离的本地存储规范
 - 项目目录内 Rust 工具链与 release 构建

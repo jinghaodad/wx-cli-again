@@ -9,6 +9,8 @@
   `md5(UIN + normalized_wxid)[:16]` AES-key rule as macOS.
 - Linux XOR keys now use `UIN & 0xff`, fixing V2 extraction for HEVC/wxgf
   images whose tail does not use a JPEG-derived XOR vote.
+- Added a complete server environment, component inventory, local-storage and
+  command reference for the deployed Linux sidecar.
 
 ## 0.7.0 - 2026-11-28
 

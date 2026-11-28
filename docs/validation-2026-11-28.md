@@ -10,6 +10,10 @@
   - WeChat: `/data/wechat`
   - wx-cli: `/data/wx-cli-again`
 
+The full installed-component inventory, local storage contract and daily
+command guide is maintained in
+[`server-environment-and-usage.md`](server-environment-and-usage.md).
+
 ## Build
 
 - Rust stable `1.100.1`
