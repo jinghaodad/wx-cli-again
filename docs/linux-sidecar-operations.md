@@ -169,10 +169,12 @@ Supported decoders:
 - V1 fixed AES (`07 08 01 08 07`)
 - V2 AES-128-ECB + XOR (`07 08 02 08 07`)
 
-Linux V2 support scans the `wechat` process for the 16/32-byte alphanumeric
-image key and verifies it against V2 template ciphertexts. This operation
-requires `CAP_SYS_PTRACE`, which the launcher grants only to the short-lived
-sidecar.
+Linux V2 support reads the UIN from
+`.xwechat/net/kvcomm/monitordata_<uin>_<id>`, derives the image AES key with
+`md5(str(uin) + normalized_wxid)[:16]`, and uses `uin & 0xff` as the XOR key.
+It verifies the candidate against V2 template ciphertexts. Process-memory
+candidate scanning remains as a fallback and requires `CAP_SYS_PTRACE`, which
+the launcher grants only to the short-lived sidecar.
 
 An image cannot be extracted if the original `.dat` was never downloaded to
 the local WeChat data tree. `attachments` may still list its message metadata.
@@ -196,6 +198,16 @@ There are three distinct data classes:
 Raw AES keys, authorization keys and binary payloads are deliberately omitted
 from CLI output. Metadata does not imply that the asset body is downloaded;
 WeChat downloads some stickers and images lazily.
+
+Downloaded non-store sticker assets are cached as encrypted files under:
+
+```text
+business/emoticon/Persist/<prefix>/<md5>
+business/emoticon/Thumb/<prefix>/<md5>.thumb
+```
+
+They are not plaintext image files. The current release exposes their metadata
+but does not export or decrypt sticker bodies.
 
 ## Usage rules
 

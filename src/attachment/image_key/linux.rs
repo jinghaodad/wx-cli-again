@@ -15,7 +15,8 @@ use crate::config;
 
 use super::{
     attach_root_for_db_dir, configured_db_dir_for_wxid, derive_xor_key_from_v2_dat,
-    find_v2_template_ciphertexts, scan_candidate_buffer, ImageKeyMaterial, ImageKeyProvider,
+    find_v2_template_ciphertexts, normalize_wxid, scan_candidate_buffer, verify_aes_key,
+    wxid_from_db_dir, ImageKeyMaterial, ImageKeyProvider,
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -50,17 +51,22 @@ impl ImageKeyProvider for LinuxImageKeyProvider {
             .map_err(|err| anyhow::anyhow!("读取 config.db_dir 失败: {}", err))?;
         let db_dir = configured_db_dir_for_wxid(configured_db_dir, wxid);
         let attach_dir = attach_root_for_db_dir(&db_dir);
-        let key = derive_key_for_paths(&attach_dir)?;
+        let key = derive_key_for_paths(&db_dir, &attach_dir)?;
         self.cache.lock().unwrap().insert(cache_key, key);
         Ok(key)
     }
 }
 
-fn derive_key_for_paths(attach_dir: &Path) -> Result<ImageKeyMaterial> {
+fn derive_key_for_paths(db_dir: &Path, attach_dir: &Path) -> Result<ImageKeyMaterial> {
     let templates = find_v2_template_ciphertexts(attach_dir, 3, 64)?;
     if templates.is_empty() {
         bail!("在 {} 下找不到 V2 模板文件", attach_dir.display());
     }
+
+    if let Some(found) = derive_key_from_kvcomm(db_dir, &templates) {
+        return Ok(found);
+    }
+
     let xor_key = derive_xor_key_from_v2_dat(attach_dir, 10, 3)?
         .map(|(key, _, _)| key)
         .unwrap_or(0x88);
@@ -70,6 +76,88 @@ fn derive_key_for_paths(attach_dir: &Path) -> Result<ImageKeyMaterial> {
         .with_context(|| format!("扫描 Linux 微信进程 {} 的内存失败", pid))?;
 
     Ok(ImageKeyMaterial { aes_key, xor_key })
+}
+
+fn derive_key_from_kvcomm(db_dir: &Path, templates: &[[u8; 16]]) -> Option<ImageKeyMaterial> {
+    let db_root = db_dir
+        .ancestors()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("xwechat_files"))?;
+    let config_root = db_root.parent()?;
+    let wxid = wxid_from_db_dir(db_dir)?;
+    let mut wxids = vec![normalize_wxid(&wxid)];
+    if wxids[0] != wxid {
+        wxids.push(wxid);
+    }
+
+    let mut kvcomm_dirs = vec![
+        config_root.join(".xwechat/net/kvcomm"),
+        config_root.join("xwechat/net/kvcomm"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        kvcomm_dirs.push(home.join(".xwechat/net/kvcomm"));
+        kvcomm_dirs.push(home.join("xwechat/net/kvcomm"));
+    }
+
+    for kvcomm_dir in kvcomm_dirs {
+        let Ok(entries) = std::fs::read_dir(kvcomm_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(uin) = parse_uin_from_kvcomm_name(&name) else {
+                continue;
+            };
+            for wxid in &wxids {
+                let material = derive_image_key_material(uin, wxid);
+                if verify_aes_key(&material.aes_key, templates) {
+                    return Some(material);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_uin_from_kvcomm_name(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("monitordata_")?;
+    let (uin_text, _) = rest.split_once('_')?;
+    uin_text.parse().ok()
+}
+
+fn derive_image_key_material(uin: u32, wxid: &str) -> ImageKeyMaterial {
+    let digest = format!("{:x}", md5::compute(format!("{uin}{wxid}")));
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(&digest.as_bytes()[..16]);
+    ImageKeyMaterial {
+        aes_key,
+        xor_key: (uin & 0xFF) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{derive_image_key_material, parse_uin_from_kvcomm_name};
+
+    #[test]
+    fn parses_linux_kvcomm_uin() {
+        assert_eq!(
+            parse_uin_from_kvcomm_name("monitordata_4018950490_20785"),
+            Some(4_018_950_490)
+        );
+        assert_eq!(parse_uin_from_kvcomm_name("new_strategy_file_kv"), None);
+    }
+
+    #[test]
+    fn derived_material_uses_uin_low_byte_for_xor() {
+        let material = derive_image_key_material(4_018_950_490, "wxid_lg4narwsv4gq22");
+        assert_eq!(material.xor_key, 0x5A);
+        assert!(material
+            .aes_key
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit()));
+    }
 }
 
 fn find_wechat_pid() -> Option<u32> {

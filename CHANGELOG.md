@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1 - 2026-11-28
+
+### Fixed
+
+- Linux image-key derivation now reads the UIN from WeChat's
+  `.xwechat/net/kvcomm/monitordata_<uin>_<id>` file and applies the same
+  `md5(UIN + normalized_wxid)[:16]` AES-key rule as macOS.
+- Linux XOR keys now use `UIN & 0xff`, fixing V2 extraction for HEVC/wxgf
+  images whose tail does not use a JPEG-derived XOR vote.
+
 ## 0.7.0 - 2026-11-28
 
 ### Added

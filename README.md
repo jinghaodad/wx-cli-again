@@ -58,7 +58,7 @@ cargo build --release
 # 安装到用户 PATH（覆盖旧版）
 mkdir -p ~/.local/bin
 cp target/release/wx ~/.local/bin/wx
-wx --version   # 应显示当前 Cargo.toml 版本，如 0.7.0
+wx --version   # 应显示当前 Cargo.toml 版本，如 0.7.1
 ```
 
 Windows：
@@ -330,7 +330,7 @@ wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 V2 image key 提取：
 - **macOS**：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）；xor_key = `uin & 0xff`，**不是硬编码 0x88**
 - **Windows**：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
-- **Linux**：扫描 `wechat`/`weixin` 进程内存，匹配 `[A-Za-z0-9]{32|16}` 候选并按 V2 template 反验；需要 `CAP_SYS_PTRACE`
+- **Linux**：从 `.xwechat/net/kvcomm/monitordata_<uin>_<id>` 读取 UIN，按 `md5(UIN + normalized_wxid)[:16]` 派生 AES key，并用 `UIN & 0xff` 得到 XOR key；进程内存扫描作为 fallback
 
 ### 联系人 & 群组
 
