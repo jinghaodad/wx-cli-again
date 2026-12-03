@@ -2,6 +2,59 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+fn default_message_sync_version() -> u32 {
+    1
+}
+
+fn default_message_sync_overlap_seconds() -> u64 {
+    900
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageSyncCursor {
+    #[serde(default)]
+    pub create_time: i64,
+    #[serde(default)]
+    pub local_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageSyncCatalogEntry {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub chat_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageSyncState {
+    #[serde(default = "default_message_sync_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub baseline_ts: i64,
+    #[serde(default)]
+    pub audit_calls: u64,
+    #[serde(default)]
+    pub catalog: HashMap<String, MessageSyncCatalogEntry>,
+    #[serde(default)]
+    pub chats: HashMap<String, MessageSyncCursor>,
+    #[serde(default)]
+    pub recent: HashMap<String, i64>,
+}
+
+impl Default for MessageSyncState {
+    fn default() -> Self {
+        Self {
+            version: default_message_sync_version(),
+            baseline_ts: 0,
+            audit_calls: 0,
+            catalog: HashMap::new(),
+            chats: HashMap::new(),
+            recent: HashMap::new(),
+        }
+    }
+}
+
 /// CLI 向 daemon 发送的请求（换行符分隔 JSON，与 Python 版兼容）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -80,8 +133,33 @@ pub enum Request {
         /// None 表示首次运行，会返回 new_state 供下次使用
         #[serde(skip_serializing_if = "Option::is_none")]
         state: Option<HashMap<String, i64>>,
+        /// 上次检查时消息分片源文件（含 WAL）的 mtime 快照。
+        /// None 表示旧版状态，先建立基线。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_state: Option<HashMap<String, u64>>,
         #[serde(default = "default_limit_200")]
         limit: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        with_meta: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        debug_source: bool,
+    },
+    /// Reliable cursor-based message synchronization.
+    MessageSync {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<MessageSyncState>,
+        #[serde(default)]
+        chats: Vec<String>,
+        #[serde(default)]
+        filter: Vec<String>,
+        #[serde(default = "default_limit_200")]
+        limit: usize,
+        #[serde(default = "default_message_sync_overlap_seconds")]
+        overlap_seconds: u64,
+        #[serde(default)]
+        include_recent: bool,
+        #[serde(default)]
+        audit: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]

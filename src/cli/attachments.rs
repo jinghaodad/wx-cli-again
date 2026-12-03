@@ -5,7 +5,7 @@ use super::output::{emit_warnings, print_response, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
 
-/// `wx attachments` — 列出指定会话的附件消息（默认 image，可多选）。
+/// `wx attachments` — 列出指定会话的图片或文件附件（默认 image，可多选）。
 ///
 /// 输出每条 `attachment_id`，再传给 `wx extract` 才真正读 message_resource.db
 /// 与本地 .dat 解码。这一步只查 `Msg_<chat>` 表，几千条群聊也能秒返。

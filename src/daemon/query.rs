@@ -4,11 +4,13 @@ use regex::Regex;
 use roxmltree::{Document, Node};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::cache::{CacheMode, DbCache};
 use super::meta::{derive_status, discover_unknown_shards, Meta};
+use crate::ipc::{MessageSyncCatalogEntry, MessageSyncCursor, MessageSyncState};
 
 /// 静态编译的 Msg 表名正则，避免在热路径中重复编译
 fn msg_table_re() -> &'static Regex {
@@ -1506,11 +1508,23 @@ fn query_messages_conn(
         format!("WHERE {}", clauses.join(" AND "))
     };
 
+    let columns = table_column_names(conn, table)?;
+    let server_id_expr = if columns.contains("server_id") {
+        "server_id"
+    } else {
+        "NULL AS server_id"
+    };
+    let packed_info_expr = if columns.contains("packed_info_data") {
+        "packed_info_data"
+    } else {
+        "NULL AS packed_info_data"
+    };
     let sql = format!(
         "SELECT local_id, local_type, create_time, real_sender_id,
-                message_content, WCDB_CT_message_content
+                message_content, WCDB_CT_message_content,
+                {}, {}
          FROM [{}] {} ORDER BY create_time DESC LIMIT ? OFFSET ?",
-        table, where_clause
+        server_id_expr, packed_info_expr, table, where_clause
     );
 
     params.push(Box::new(limit as i64));
@@ -1527,13 +1541,25 @@ fn query_messages_conn(
                 row.get::<_, i64>(3)?,
                 get_content_bytes(row, 4),
                 row.get::<_, i64>(5).unwrap_or(0),
+                row.get::<_, Option<i64>>(6).unwrap_or(None),
+                row.get::<_, Option<Vec<u8>>>(7).unwrap_or(None),
             ))
         })?
         .filter_map(|r| r.ok())
         .collect::<Vec<_>>();
 
     let mut result = Vec::new();
-    for (local_id, local_type, ts, real_sender_id, content_bytes, ct) in rows {
+    for (
+        local_id,
+        local_type,
+        ts,
+        real_sender_id,
+        content_bytes,
+        ct,
+        server_id,
+        packed_info,
+    ) in rows
+    {
         let content = decompress_message(&content_bytes, ct);
         let sender_username = sender_username(real_sender_id, &content, is_group, chat_username, &id2u);
         let sender = sender_label(
@@ -1557,6 +1583,13 @@ fn query_messages_conn(
             "local_id": local_id,
         });
         attach_type_fields(&mut msg, local_type, &content);
+        attach_voice_fields(
+            &mut msg,
+            local_type,
+            &content,
+            server_id,
+            packed_info.as_deref(),
+        );
         add_sender_identity(&mut msg, is_group, &sender_username, names_map, group_nicknames);
         if let Some(u) = url {
             msg["url"] = serde_json::Value::String(u);
@@ -2214,6 +2247,16 @@ fn get_content_bytes(row: &rusqlite::Row<'_>, idx: usize) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+fn table_column_names(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    let escaped = table.replace(']', "]]");
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info([{}])", escaped))?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|row| row.ok())
+        .collect();
+    Ok(names)
+}
+
 fn decompress_message(data: &[u8], ct: i64) -> String {
     if ct == 4 && !data.is_empty() {
         // zstd 压缩
@@ -2268,6 +2311,39 @@ pub fn type_id(t: i64) -> String {
     }
 }
 
+fn detect_file_format(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"%PDF") {
+        return "pdf";
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return "zip";
+    }
+    if bytes.starts_with(b"\xD0\xCF\x11\xE0") {
+        return "ole";
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return "png";
+    }
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        return "jpg";
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "gif";
+    }
+    if bytes.starts_with(b"RIFF") {
+        return "riff";
+    }
+    let sample = &bytes[..bytes.len().min(512)];
+    if !sample.contains(&0)
+        && std::str::from_utf8(sample)
+            .map(|text| !text.chars().any(char::is_control) || text.contains('\n'))
+            .unwrap_or(false)
+    {
+        return "text";
+    }
+    "bin"
+}
+
 pub fn fmt_type(t: i64) -> String {
     let base = type_code(t);
     match base {
@@ -2309,6 +2385,119 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
             }
         }
     }
+}
+
+/// Add voice metadata and WeChat's built-in speech-to-text result.
+///
+/// WeChat 4.x stores the transcript in the voice row's `packed_info_data`
+/// protobuf rather than in `message_content`. The observed schema is:
+/// top-level field 5 (message) -> nested field 2 (UTF-8 transcript).
+fn attach_voice_fields(
+    msg: &mut Value,
+    local_type: i64,
+    content: &str,
+    server_id: Option<i64>,
+    packed_info: Option<&[u8]>,
+) {
+    if type_code(local_type) != 34 {
+        return;
+    }
+    let Some(obj) = msg.as_object_mut() else {
+        return;
+    };
+    if let Some(server_id) = server_id {
+        obj.insert("server_id".into(), json!(server_id));
+    }
+
+    let xml = strip_group_prefix(content);
+    if let Ok(doc) = Document::parse(&xml) {
+        if let Some(voice) = doc
+            .descendants()
+            .find(|node| node.has_tag_name("voicemsg"))
+        {
+            if let Some(duration) = voice
+                .attribute("voicelength")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|v| *v > 0)
+            {
+                obj.insert("voice_duration_ms".into(), json!(duration));
+            }
+            if let Some(size) = voice
+                .attribute("length")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|v| *v > 0)
+            {
+                obj.insert("voice_size_bytes".into(), json!(size));
+            }
+            if let Some(format) = voice
+                .attribute("voiceformat")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+            {
+                obj.insert("voice_format".into(), json!(format));
+            }
+        }
+    }
+
+    if let Some(transcript) = packed_info.and_then(voice_transcript_from_packed_info) {
+        obj.insert("transcript".into(), json!(transcript));
+    }
+}
+
+fn read_proto_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *data.get(*offset)?;
+        *offset += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn proto_length_delimited_field<'a>(data: &'a [u8], wanted: u64) -> Option<&'a [u8]> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let key = read_proto_varint(data, &mut offset)?;
+        let field = key >> 3;
+        let wire = (key & 0x7) as u8;
+        match wire {
+            0 => {
+                read_proto_varint(data, &mut offset)?;
+            }
+            1 => {
+                offset = offset.checked_add(8)?;
+            }
+            2 => {
+                let length = usize::try_from(read_proto_varint(data, &mut offset)?).ok()?;
+                let end = offset.checked_add(length)?;
+                let payload = data.get(offset..end)?;
+                if field == wanted {
+                    return Some(payload);
+                }
+                offset = end;
+            }
+            5 => {
+                offset = offset.checked_add(4)?;
+            }
+            _ => return None,
+        }
+        if offset > data.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn voice_transcript_from_packed_info(data: &[u8]) -> Option<String> {
+    let message = proto_length_delimited_field(data, 5)?;
+    let transcript = proto_length_delimited_field(message, 2)?;
+    let text = std::str::from_utf8(transcript).ok()?.trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text.to_string())
 }
 
 fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
@@ -2456,6 +2645,22 @@ fn format_file_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> Stri
     } else {
         format!("{} ({})", base, meta.join(", "))
     }
+}
+
+fn file_appmsg_metadata(content: &str) -> Option<(String, String, u64)> {
+    let xml = strip_group_prefix(content);
+    let doc = Document::parse(&xml).ok()?;
+    let appmsg = doc.descendants().find(|node| node.has_tag_name("appmsg"))?;
+    if xml_text(xml_child(appmsg, "type")).as_deref() != Some("6") {
+        return None;
+    }
+    let title = xml_text(xml_child(appmsg, "title")).unwrap_or_default();
+    let attach = xml_child(appmsg, "appattach")?;
+    let extension = xml_text(xml_child(attach, "fileext")).unwrap_or_default();
+    let size = xml_text(xml_child(attach, "totallen"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((title, extension, size))
 }
 
 fn format_record_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> String {
@@ -2698,7 +2903,9 @@ fn unescape_html(s: &str) -> String {
 
 #[cfg(test)]
 mod type_fields_tests {
-    use super::{appmsg_type_code, attach_type_fields, type_code, type_id};
+    use super::{
+        appmsg_type_code, attach_type_fields, attach_voice_fields, type_code, type_id,
+    };
     use serde_json::json;
 
     #[test]
@@ -2731,6 +2938,39 @@ mod type_fields_tests {
         assert_eq!(msg["type_code"], 49);
         assert_eq!(msg["type_id"], "appmsg");
         assert_eq!(msg["appmsg_type"], 6);
+    }
+
+    #[test]
+    fn voice_fields_include_transcript_and_duration() {
+        let content = concat!(
+            r#"<msg><voicemsg endflag="1" voiceformat="4" voicelength="3798" "#,
+            r#"length="5687" /></msg>"#
+        );
+        let transcript = "你可以识别到语音消息吗？";
+        let mut packed = vec![0x08, 0x01, 0x10, 0x02];
+        packed.extend_from_slice(&[0x2a, 0x28, 0x08, 0x02, 0x12, 0x24]);
+        packed.extend_from_slice(transcript.as_bytes());
+        let mut msg = json!({"type": "语音"});
+        attach_voice_fields(
+            &mut msg,
+            34,
+            content,
+            Some(6646383424733597439),
+            Some(&packed),
+        );
+        assert_eq!(msg["server_id"], 6646383424733597439i64);
+        assert_eq!(msg["voice_duration_ms"], 3798);
+        assert_eq!(msg["voice_size_bytes"], 5687);
+        assert_eq!(msg["voice_format"], 4);
+        assert_eq!(msg["transcript"], transcript);
+    }
+
+    #[test]
+    fn voice_transcript_missing_does_not_add_empty_field() {
+        let mut msg = json!({"type": "语音"});
+        attach_voice_fields(&mut msg, 34, "<msg><voicemsg /></msg>", None, None);
+        assert!(msg.get("transcript").is_none());
+        assert!(msg.get("voice_duration_ms").is_none());
     }
 }
 
@@ -2833,6 +3073,26 @@ mod appmsg_tests {
         assert_eq!(
             parse_appmsg(xml).as_deref(),
             Some("[文件] report.pdf (1.5 KB, pdf)")
+        );
+    }
+
+    #[test]
+    fn parse_file_appmsg_extracts_structured_metadata() {
+        let xml = r#"
+<msg>
+  <appmsg appid="" sdkver="0">
+    <title>徒步攻略.docx</title>
+    <type>6</type>
+    <appattach>
+      <totallen>4096</totallen>
+      <fileext>docx</fileext>
+    </appattach>
+  </appmsg>
+</msg>
+        "#;
+        assert_eq!(
+            file_appmsg_metadata(xml),
+            Some(("徒步攻略.docx".to_string(), "docx".to_string(), 4096))
         );
     }
 
@@ -3593,12 +3853,111 @@ pub async fn q_members(db: &DbCache, names: &Names, chat: &str) -> Result<Value>
     }))
 }
 
-/// 查询新消息：以 session.db 的 last_timestamp 作为 inbox 索引，
-/// 只查询 last_timestamp > state[username] 的会话，精确且高效
+fn current_message_shard_mtimes(db: &DbCache, names: &Names) -> HashMap<String, u64> {
+    names
+        .msg_db_keys
+        .iter()
+        .map(|rel_key| {
+            let source = db
+                .db_dir()
+                .join(rel_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+            (rel_key.clone(), super::shard_meta::source_mtime_ns(&source))
+        })
+        .collect()
+}
+
+/// WAL mtime can become visible just before the SQLite transaction commits.
+/// Never consume a shard watermark while that file is still settling.
+fn shard_settled(mtime_ns: u64, now_ns: u64, settle_ns: u64) -> bool {
+    mtime_ns == 0 || mtime_ns.saturating_add(settle_ns) <= now_ns
+}
+
+/// 在已变化的 message_N.db 中找出实际前进的 Msg_<md5> 表。
+///
+/// `SessionTable.last_timestamp` 只适合做快速提示，不能作为唯一变更来源：
+/// 微信可能先把消息写进 Msg 表，过很久才推进会话索引。消息分片的 WAL
+/// mtime 会随写入立即变化，因此这里以分片变化作为可靠触发条件。
+fn changed_message_users(
+    connection: &Connection,
+    hash_to_username: &HashMap<String, String>,
+    state: &HashMap<String, i64>,
+    fallback_ts: i64,
+) -> Result<Vec<(String, i64)>> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_master \
+         WHERE type='table' AND name LIKE 'Msg_%'",
+    )?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut changed = Vec::new();
+    for table in tables {
+        if !msg_table_re().is_match(&table) {
+            continue;
+        }
+        let Some(hash) = table.strip_prefix("Msg_") else {
+            continue;
+        };
+        let Some(username) = hash_to_username.get(hash) else {
+            continue;
+        };
+        let since = state.get(username).copied().unwrap_or(fallback_ts);
+        let max_ts = connection
+            .query_row(
+                &format!("SELECT MAX(create_time) FROM [{}]", table),
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        if max_ts.unwrap_or(0) > since {
+            changed.push((username.clone(), since));
+        }
+    }
+    Ok(changed)
+}
+
+fn build_next_message_state(
+    previous: &HashMap<String, i64>,
+    session_ts: &HashMap<String, i64>,
+    candidates: &HashMap<String, i64>,
+    returned_max: &HashMap<String, i64>,
+) -> HashMap<String, i64> {
+    let mut next = previous.clone();
+    for (username, timestamp) in session_ts {
+        next.entry(username.clone())
+            .and_modify(|known| *known = (*known).max(*timestamp))
+            .or_insert(*timestamp);
+    }
+    for (username, since) in candidates {
+        let value = match (returned_max.get(username), previous.get(username)) {
+            (Some(timestamp), _) => *timestamp,
+            (None, Some(timestamp)) => *timestamp,
+            (None, None) => next.get(username).copied().unwrap_or(*since),
+        };
+        next.insert(username.clone(), value);
+    }
+    // A discovered-but-unmapped chat still must not regress its prior cursor.
+    for (username, timestamp) in previous {
+        next.entry(username.clone())
+            .and_modify(|known| *known = (*known).max(*timestamp))
+            .or_insert(*timestamp);
+    }
+    next
+}
+
+/// 查询新消息。
+///
+/// `SessionTable.last_timestamp` 用作低成本的提示信号；消息分片 WAL mtime
+/// 用作可靠信号。即使会话索引暂时不前进，只要 Msg 表已写入新消息，命令也会
+/// 在本次调用中发现对应会话。每个会话的返回水位只增不减，避免索引回退造成
+/// 重复或漏读。
 pub async fn q_new_messages(
     db: &DbCache,
     names: &Names,
     state: Option<HashMap<String, i64>>,
+    shard_state: Option<HashMap<String, u64>>,
     limit: usize,
     with_meta: bool,
     debug_source: bool,
@@ -3627,46 +3986,89 @@ pub async fn q_new_messages(
     })
     .await??;
 
-    // 2. 记录 session.db 的当前快照（用于构建 new_state 基础）
+    // 2. 记录 session.db 的当前快照
     let session_ts_map: HashMap<String, i64> = all_sessions
         .iter()
         .map(|(u, ts)| (u.clone(), *ts))
         .collect();
 
-    // 3. 找出有新消息的会话
-    // 不在 state 中的会话（首次运行或新会话）以 fallback_ts 为基准
-    let changed: Vec<(String, i64)> = all_sessions
-        .into_iter()
-        .filter(|(uname, ts)| {
-            let last_known = state
-                .as_ref()
-                .and_then(|m| m.get(uname))
-                .copied()
-                .unwrap_or(fallback_ts);
-            *ts > last_known
+    // 会话表是提示信号：先收集它已经观察到的变化。
+    let mut candidates: HashMap<String, i64> = HashMap::new();
+    for (uname, ts) in &all_sessions {
+        let last_known = state
+            .as_ref()
+            .and_then(|m| m.get(uname))
+            .copied()
+            .unwrap_or(fallback_ts);
+        if *ts > last_known {
+            candidates.insert(uname.clone(), last_known);
+        }
+    }
+
+    // 消息分片是可靠信号：只在源文件（含 WAL）mtime 变化时扫描 Msg 表。
+    // 旧状态文件没有 shard_state 时先建立基线，避免升级时回灌历史消息。
+    let current_shard_state = current_message_shard_mtimes(db, names);
+    let shard_state_was_missing = shard_state.is_none();
+    let mut new_shard_state = shard_state.unwrap_or_default();
+    let hash_to_username: HashMap<String, String> = session_ts_map
+        .keys()
+        .map(|username| {
+            (
+                format!("{:x}", md5::compute(username.as_bytes())),
+                username.clone(),
+            )
         })
         .collect();
+    let empty_state = HashMap::new();
+    let stable_state = state.as_ref().unwrap_or(&empty_state);
+    let mut changed_shards: Vec<String> = if shard_state_was_missing {
+        Vec::new()
+    } else {
+        current_shard_state
+            .iter()
+            .filter(|(rel_key, mtime)| {
+                new_shard_state
+                    .get(*rel_key)
+                    .map(|previous| previous != *mtime)
+                    .unwrap_or(true)
+            })
+            .map(|(rel_key, _)| rel_key.clone())
+            .collect()
+    };
+    changed_shards.sort();
+
+    for rel_key in &changed_shards {
+        let mtime_ns = current_shard_state.get(rel_key).copied().unwrap_or(0);
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        if !shard_settled(mtime_ns, now_ns, 2_000_000_000) {
+            // Leave the old watermark in place so the next poll retries after
+            // the transaction and its WAL commit marker are fully visible.
+            continue;
+        }
+        let Some((connection, _)) = db.open_query_conn(rel_key).await? else {
+            continue;
+        };
+        let hash_lookup = hash_to_username.clone();
+        let state_snapshot = stable_state.clone();
+        let discovered = tokio::task::spawn_blocking(move || {
+            changed_message_users(&connection, &hash_lookup, &state_snapshot, fallback_ts)
+        })
+        .await??;
+        for (username, since) in discovered {
+            candidates.entry(username).or_insert(since);
+        }
+        if let Some(mtime) = current_shard_state.get(rel_key) {
+            new_shard_state.insert(rel_key.clone(), *mtime);
+        }
+    }
+    if shard_state_was_missing {
+        new_shard_state.extend(current_shard_state.clone());
+    }
 
     let unknown_shards = current_unknown_shards(db, names);
-
-    if changed.is_empty() {
-        let meta = meta_for_global_query(
-            0,
-            0,
-            unknown_shards,
-            true,
-            with_meta,
-            debug_source,
-            Some(HashMap::new()),
-            Some(HashMap::new()),
-        );
-        return Ok(json!({
-            "count": 0,
-            "messages": [],
-            "new_state": session_ts_map,
-            "meta": meta,
-        }));
-    }
 
     // 4. 只查询有新消息的会话的消息表
     // per_table_limit 取 limit*5 防止单表截断，最终由全局 truncate 收尾
@@ -3677,12 +4079,8 @@ pub async fn q_new_messages(
     let mut cache_modes: HashMap<String, String> = HashMap::new();
     let mut shard_paths: HashMap<String, String> = HashMap::new();
 
-    for (uname, _) in &changed {
-        let since_ts = state
-            .as_ref()
-            .and_then(|m| m.get(uname))
-            .copied()
-            .unwrap_or(fallback_ts);
+    for (uname, since_ts) in &candidates {
+        let since_ts = *since_ts;
         // 用 since 做分片时间路由，跳过冷库
         let since_for_route = Some(since_ts.saturating_add(1));
         let (shards, _) = find_msg_shards(db, names, uname, since_for_route, None).await?;
@@ -3751,7 +4149,8 @@ pub async fn q_new_messages(
                 let mut result = Vec::new();
                 for (local_id, local_type, ts, real_sender_id, content_bytes, ct) in rows {
                     let content = decompress_message(&content_bytes, ct);
-                    let sender_username = sender_username(real_sender_id, &content, is_group, &uname2, &id2u);
+                    let sender_username =
+                        sender_username(real_sender_id, &content, is_group, &uname2, &id2u);
                     let sender = sender_label(
                         real_sender_id,
                         &content,
@@ -3775,7 +4174,13 @@ pub async fn q_new_messages(
                         "type": fmt_type(local_type),
                     });
                     attach_type_fields(&mut msg, local_type, &content);
-                    add_sender_identity(&mut msg, is_group, &sender_username, &names_map, &group_nicknames2);
+                    add_sender_identity(
+                        &mut msg,
+                        is_group,
+                        &sender_username,
+                        &names_map,
+                        &group_nicknames2,
+                    );
                     if let Some(u) = url {
                         msg["url"] = serde_json::Value::String(u);
                     }
@@ -3806,14 +4211,10 @@ pub async fn q_new_messages(
     all_msgs.sort_by_key(|m| m["timestamp"].as_i64().unwrap_or(0));
     all_msgs.truncate(limit);
 
-    // 5. 重建 new_state，防止全局 limit 截断导致消息永久丢失：
-    //    - 未变化的会话：沿用 session.db 的 last_timestamp（即 session_ts_map）
-    //    - 变化但全被截断（无消息在最终结果中）：
-    //        * 后续调用 (state=Some)：保留旧 since_ts，下次重试拿这部分消息
-    //        * 首次调用 (state=None)：advance 到 session_ts，避免 since_ts 锁死在
-    //          fallback_ts 导致后续每次都回扫 24h。窗口会随调用次数 + 时间累积扩大，
-    //          性能持续衰退。代价：首次 + 被截断会话的老消息看不到，需走 `wx history`。
-    //    - 变化且有消息返回：advance 到该会话在结果中的最大 timestamp（增量 fetch 标准语义）
+    // 5. 重建水位。每会话水位只增不减：
+    //    - 先合并旧水位与当前会话索引的较大值；
+    //    - 查询到消息时推进到本次返回的最大 timestamp；
+    //    - 被全局 limit 截断时保留旧水位，下一轮继续取。
     let returned_max_ts: HashMap<String, i64> = {
         let mut m: HashMap<String, i64> = HashMap::new();
         for msg in &all_msgs {
@@ -3826,24 +4227,8 @@ pub async fn q_new_messages(
         }
         m
     };
-    let mut new_state = session_ts_map;
-    for (uname, _) in &changed {
-        let in_results = returned_max_ts.contains_key(uname);
-        let prev = state.as_ref().and_then(|m| m.get(uname)).copied();
-        let next_ts = match (in_results, prev) {
-            (true, _) => {
-                // 有消息返回：advance 到 returned_max；返回的最大 ts 通常 ≤ session_ts，
-                // 这样下次查 `since > returned_max` 仍能拿到 returned_max..session_ts 的截断尾巴。
-                returned_max_ts[uname]
-            }
-            (false, Some(prev)) => prev, // 后续 + 截断：保持旧 since
-            (false, None) => {
-                // 首次 + 截断：advance 到 session_ts 兜底，避免 since_ts 锁死。
-                new_state.get(uname).copied().unwrap_or(fallback_ts)
-            }
-        };
-        new_state.insert(uname.clone(), next_ts);
-    }
+    let new_state =
+        build_next_message_state(stable_state, &session_ts_map, &candidates, &returned_max_ts);
 
     let meta = meta_for_global_query(
         scanned_rel_keys.len(),
@@ -3860,8 +4245,987 @@ pub async fn q_new_messages(
         "count": all_msgs.len(),
         "messages": all_msgs,
         "new_state": new_state,
+        "new_shard_state": new_shard_state,
         "meta": meta,
     }))
+}
+
+const MESSAGE_SYNC_AUDIT_INTERVAL: u64 = 10;
+
+fn sync_chat_allowed(chat_type: &str, filter: &[String]) -> bool {
+    filter.is_empty()
+        || filter.iter().any(|item| item == "all")
+        || filter.iter().any(|item| item == chat_type)
+}
+
+async fn load_sync_sessions(db: &DbCache) -> Result<Vec<(String, i64)>> {
+    let path = db
+        .get("session/session.db")
+        .await?
+        .context("无法解密 session.db")?;
+    tokio::task::spawn_blocking(move || -> Result<Vec<(String, i64)>> {
+        let conn = Connection::open(path)?;
+        let mut stmt = conn.prepare(
+            "SELECT username, last_timestamp
+             FROM SessionTable
+             WHERE last_timestamp > 0
+             ORDER BY last_timestamp DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1).unwrap_or(0),
+                ))
+            })?
+            .filter_map(|row| row.ok())
+            .collect();
+        Ok(rows)
+    })
+    .await?
+}
+
+fn build_sync_catalog(
+    names: &Names,
+    sessions: &[(String, i64)],
+) -> HashMap<String, MessageSyncCatalogEntry> {
+    let mut catalog: HashMap<String, MessageSyncCatalogEntry> = names
+        .map
+        .iter()
+        .map(|(username, display_name)| {
+            (
+                username.clone(),
+                MessageSyncCatalogEntry {
+                    display_name: display_name.clone(),
+                    chat_type: chat_type_of(username, names).to_string(),
+                },
+            )
+        })
+        .collect();
+    for (username, _) in sessions {
+        catalog.entry(username.clone()).or_insert_with(|| {
+            MessageSyncCatalogEntry {
+                display_name: names.display(username),
+                chat_type: chat_type_of(username, names).to_string(),
+            }
+        });
+    }
+    catalog
+}
+
+fn sync_catalog_changes(
+    previous: &HashMap<String, MessageSyncCatalogEntry>,
+    current: &HashMap<String, MessageSyncCatalogEntry>,
+) -> Vec<Value> {
+    let mut changes = Vec::new();
+    for (username, entry) in current {
+        match previous.get(username) {
+            None => changes.push(json!({
+                "kind": "added",
+                "username": username,
+                "chat": entry.display_name,
+                "chat_type": entry.chat_type,
+            })),
+            Some(old)
+                if !entry.display_name.is_empty()
+                    && old.display_name != entry.display_name =>
+            {
+                changes.push(json!({
+                    "kind": "renamed",
+                    "username": username,
+                    "chat": entry.display_name,
+                    "previous": old.display_name,
+                    "chat_type": entry.chat_type,
+                }));
+            }
+            _ => {}
+        }
+    }
+    changes.sort_by(|left, right| {
+        left.get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(right.get("username").and_then(Value::as_str).unwrap_or(""))
+    });
+    changes
+}
+
+fn sync_hash_index(
+    names: &Names,
+    sessions: &[(String, i64)],
+) -> HashMap<String, String> {
+    let mut index = names.md5_to_uname.clone();
+    for (username, _) in sessions {
+        index.insert(format!("{:x}", md5::compute(username.as_bytes())), username.clone());
+    }
+    index
+}
+
+fn sync_message_id(username: &str, message: &Value) -> String {
+    let timestamp = message
+        .get("timestamp")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let local_id = message
+        .get("local_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let server_id = message
+        .get("server_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let material = format!("{username}\0{timestamp}\0{local_id}\0{server_id}");
+    format!("{:x}", Sha256::digest(material.as_bytes()))
+}
+
+fn advance_sync_cursor(cursor: &mut MessageSyncCursor, message: &Value) -> bool {
+    let timestamp = message
+        .get("timestamp")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let local_id = message
+        .get("local_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if timestamp > cursor.create_time
+        || (timestamp == cursor.create_time && local_id > cursor.local_id)
+    {
+        cursor.create_time = timestamp;
+        cursor.local_id = local_id;
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_sync_messages_conn(
+    conn: &Connection,
+    table: &str,
+    chat_username: &str,
+    is_group: bool,
+    names_map: &HashMap<String, String>,
+    group_nicknames: &HashMap<String, String>,
+    lower_ts: i64,
+    upper_ts: Option<i64>,
+    after: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let columns = table_column_names(conn, table)?;
+    let server_id_expr = if columns.contains("server_id") {
+        "server_id"
+    } else {
+        "NULL AS server_id"
+    };
+    let packed_info_expr = if columns.contains("packed_info_data") {
+        "packed_info_data"
+    } else {
+        "NULL AS packed_info_data"
+    };
+
+    let mut clauses = vec!["create_time >= ?".to_string()];
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
+        vec![Box::new(lower_ts)];
+    if let Some(upper_ts) = upper_ts {
+        clauses.push("create_time <= ?".into());
+        params.push(Box::new(upper_ts));
+    }
+    if let Some((after_ts, after_local_id)) = after {
+        clauses.push(
+            "(create_time > ? OR (create_time = ? AND local_id > ?))".into(),
+        );
+        params.push(Box::new(after_ts));
+        params.push(Box::new(after_ts));
+        params.push(Box::new(after_local_id));
+    }
+    params.push(Box::new(limit.max(1) as i64));
+    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+        params.iter().map(|item| item.as_ref()).collect();
+    let sql = format!(
+        "SELECT local_id, local_type, create_time, real_sender_id,
+                message_content, WCDB_CT_message_content,
+                {}, {}
+         FROM [{}]
+         WHERE {}
+         ORDER BY create_time ASC, local_id ASC
+         LIMIT ?",
+        server_id_expr,
+        packed_info_expr,
+        table,
+        clauses.join(" AND "),
+    );
+    let id2u = load_id2u(conn);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_ref.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                get_content_bytes(row, 4),
+                row.get::<_, i64>(5).unwrap_or(0),
+                row.get::<_, Option<i64>>(6).unwrap_or(None),
+                row.get::<_, Option<Vec<u8>>>(7).unwrap_or(None),
+            ))
+        })?
+        .filter_map(|row| row.ok())
+        .collect::<Vec<_>>();
+
+    let mut result = Vec::new();
+    for (
+        local_id,
+        local_type,
+        timestamp,
+        real_sender_id,
+        content_bytes,
+        content_type,
+        server_id,
+        packed_info,
+    ) in rows
+    {
+        let content = decompress_message(&content_bytes, content_type);
+        let sender_username = sender_username(
+            real_sender_id,
+            &content,
+            is_group,
+            chat_username,
+            &id2u,
+        );
+        let sender = sender_label(
+            real_sender_id,
+            &content,
+            is_group,
+            chat_username,
+            &id2u,
+            names_map,
+            group_nicknames,
+        );
+        let text = fmt_content(local_id, local_type, &content, is_group);
+        let url = appmsg_url_for_message(local_type, &content);
+        let mut message = json!({
+            "chat": names_map
+                .get(chat_username)
+                .cloned()
+                .unwrap_or_else(|| chat_username.to_string()),
+            "username": chat_username,
+            "is_group": is_group,
+            "chat_type": if is_group { "group" } else { "private" },
+            "timestamp": timestamp,
+            "time": fmt_time(timestamp, "%Y-%m-%d %H:%M"),
+            "sender": sender,
+            "content": text,
+            "type": fmt_type(local_type),
+            "local_id": local_id,
+        });
+        attach_type_fields(&mut message, local_type, &content);
+        attach_voice_fields(
+            &mut message,
+            local_type,
+            &content,
+            server_id,
+            packed_info.as_deref(),
+        );
+        add_sender_identity(
+            &mut message,
+            is_group,
+            &sender_username,
+            names_map,
+            group_nicknames,
+        );
+        if let Some(url) = url {
+            message["url"] = Value::String(url);
+        }
+        result.push(message);
+    }
+    Ok(result)
+}
+
+async fn audit_sync_shards(
+    db: &DbCache,
+    names: &Names,
+    hash_to_username: &HashMap<String, String>,
+    state: &MessageSyncState,
+) -> (HashSet<String>, Vec<String>, Vec<String>) {
+    let mut candidates = HashSet::new();
+    let mut unknown_tables = Vec::new();
+    let mut errors = Vec::new();
+
+    for rel_key in &names.msg_db_keys {
+        let opened = match db.open_query_conn(rel_key).await {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(format!("{rel_key}: {error}"));
+                continue;
+            }
+        };
+        let Some((conn, _)) = opened else {
+            continue;
+        };
+        let rows = tokio::task::spawn_blocking(move || -> Result<Vec<(String, i64)>> {
+            let mut statement = conn.prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type='table' AND name LIKE 'Msg_%'",
+            )?;
+            let tables = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut rows = Vec::new();
+            for table in tables {
+                if !msg_table_re().is_match(&table) {
+                    continue;
+                }
+                let max_ts = conn
+                    .query_row(
+                        &format!("SELECT MAX(create_time) FROM [{}]", table),
+                        [],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                rows.push((table, max_ts));
+            }
+            Ok(rows)
+        })
+        .await;
+
+        match rows {
+            Ok(Ok(rows)) => {
+                for (table, max_ts) in rows {
+                    let Some(hash) = table.strip_prefix("Msg_") else {
+                        continue;
+                    };
+                    let Some(username) = hash_to_username.get(hash) else {
+                        unknown_tables.push(format!("{rel_key}:{table}"));
+                        continue;
+                    };
+                    let cursor_ts = state
+                        .chats
+                        .get(username)
+                        .map(|cursor| cursor.create_time)
+                        .unwrap_or(0);
+                    if max_ts > cursor_ts {
+                        candidates.insert(username.clone());
+                    }
+                }
+            }
+            Ok(Err(error)) => errors.push(format!("{rel_key}: {error}")),
+            Err(error) => errors.push(format!("{rel_key}: {error}")),
+        }
+    }
+    unknown_tables.sort();
+    errors.sort();
+    (candidates, unknown_tables, errors)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn q_message_sync(
+    db: &DbCache,
+    cached_names: &Names,
+    state: Option<MessageSyncState>,
+    requested_chats: Vec<String>,
+    filter: Vec<String>,
+    limit: usize,
+    overlap_seconds: u64,
+    include_recent: bool,
+    force_audit: bool,
+    with_meta: bool,
+    debug_source: bool,
+) -> Result<Value> {
+    let limit = limit.max(1).min(5000);
+    let overlap_seconds = overlap_seconds.min(86_400);
+    let now = Local::now().timestamp();
+    let mut errors = Vec::new();
+
+    let mut live_names = match load_names(db).await {
+        Ok(names) => names,
+        Err(error) => {
+            errors.push(format!("刷新联系人失败: {error}"));
+            cached_names.clone()
+        }
+    };
+    live_names.msg_db_keys = cached_names.msg_db_keys.clone();
+    live_names.biz_msg_db_keys = cached_names.biz_msg_db_keys.clone();
+
+    let sessions = match load_sync_sessions(db).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            errors.push(format!("读取会话列表失败: {error}"));
+            Vec::new()
+        }
+    };
+    let session_ts: HashMap<String, i64> = sessions.iter().cloned().collect();
+    let current_catalog = build_sync_catalog(&live_names, &sessions);
+    let hash_to_username = sync_hash_index(&live_names, &sessions);
+    let is_baseline = state.is_none();
+    let mut state = state.unwrap_or_default();
+    state.version = 1;
+    if state.baseline_ts <= 0 {
+        state.baseline_ts = now;
+    }
+
+    let mut catalog_changes = Vec::new();
+    let mut candidates = HashSet::new();
+    if is_baseline {
+        state.catalog = current_catalog.clone();
+        for (username, _) in &sessions {
+            let chat_type = chat_type_of(username, &live_names);
+            if sync_chat_allowed(chat_type, &filter) {
+                let initial_ts = if include_recent {
+                    now.saturating_sub(overlap_seconds as i64)
+                } else {
+                    now
+                };
+                state
+                    .chats
+                    .entry(username.clone())
+                    .or_insert(MessageSyncCursor {
+                        create_time: initial_ts,
+                        local_id: 0,
+                    });
+            }
+        }
+    } else {
+        catalog_changes.extend(sync_catalog_changes(&state.catalog, &current_catalog));
+        for (username, entry) in &current_catalog {
+            match state.catalog.get(username) {
+                None => {
+                    if sync_chat_allowed(&entry.chat_type, &filter) {
+                        state
+                            .chats
+                            .entry(username.clone())
+                            .or_insert(MessageSyncCursor {
+                                create_time: now
+                                    .saturating_sub(overlap_seconds as i64),
+                                local_id: 0,
+                            });
+                    }
+                }
+                _ => {}
+            }
+        }
+        state.catalog.extend(current_catalog.clone());
+    }
+
+    for (username, _) in &sessions {
+        let chat_type = chat_type_of(username, &live_names);
+        if sync_chat_allowed(chat_type, &filter) {
+            state
+                .chats
+                .entry(username.clone())
+                .or_insert(MessageSyncCursor {
+                    create_time: now.saturating_sub(overlap_seconds as i64),
+                    local_id: 0,
+                });
+            candidates.insert(username.clone());
+        }
+    }
+
+    for requested in requested_chats {
+        match resolve_username(&requested, &live_names) {
+            Some(username) => {
+                let chat_type = chat_type_of(&username, &live_names);
+                if !sync_chat_allowed(chat_type, &filter) {
+                    continue;
+                }
+                if !state.catalog.contains_key(&username) {
+                    state.catalog.insert(
+                        username.clone(),
+                        MessageSyncCatalogEntry {
+                            display_name: live_names.display(&username),
+                            chat_type: chat_type.to_string(),
+                        },
+                    );
+                    catalog_changes.push(json!({
+                        "kind": "added",
+                        "username": username,
+                        "chat": live_names.display(&username),
+                        "chat_type": chat_type,
+                        "source": "explicit",
+                    }));
+                }
+                state
+                    .chats
+                    .entry(username.clone())
+                    .or_insert(MessageSyncCursor {
+                        create_time: now.saturating_sub(overlap_seconds as i64),
+                        local_id: 0,
+                    });
+                candidates.insert(username);
+            }
+            None => errors.push(format!("找不到显式指定的会话: {requested}")),
+        }
+    }
+
+    let audit_due = force_audit
+        || state.audit_calls >= MESSAGE_SYNC_AUDIT_INTERVAL.saturating_sub(1);
+    let mut unknown_tables = Vec::new();
+    let mut audited_shards = 0usize;
+    if audit_due {
+        state.audit_calls = 0;
+        let (audit_candidates, unknown, audit_errors) =
+            audit_sync_shards(db, &live_names, &hash_to_username, &state).await;
+        audited_shards = live_names.msg_db_keys.len();
+        unknown_tables = unknown;
+        errors.extend(audit_errors);
+        for username in audit_candidates {
+            let chat_type = chat_type_of(&username, &live_names);
+            if sync_chat_allowed(chat_type, &filter) {
+                state
+                    .chats
+                    .entry(username.clone())
+                    .or_insert(MessageSyncCursor {
+                        create_time: now.saturating_sub(overlap_seconds as i64),
+                        local_id: 0,
+                    });
+                candidates.insert(username);
+            }
+        }
+    } else {
+        state.audit_calls = state.audit_calls.saturating_add(1);
+    }
+
+    for username in state.chats.keys() {
+        let chat_type = chat_type_of(username, &live_names);
+        if sync_chat_allowed(chat_type, &filter) {
+            candidates.insert(username.clone());
+        }
+    }
+
+    let mut ordered_candidates: Vec<String> = candidates.into_iter().collect();
+    ordered_candidates.sort_by(|left, right| {
+        session_ts
+            .get(right)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&session_ts.get(left).copied().unwrap_or(0))
+            .then_with(|| left.cmp(right))
+    });
+
+    let mut messages = Vec::new();
+    let mut has_more = false;
+    let mut scanned_chats = 0usize;
+    let mut scanned_shards = 0usize;
+    for username in ordered_candidates {
+        if messages.len() >= limit {
+            has_more = true;
+            break;
+        }
+        let chat_type = chat_type_of(&username, &live_names);
+        if !sync_chat_allowed(chat_type, &filter) {
+            continue;
+        }
+        scanned_chats += 1;
+        let cursor = state.chats.get(&username).cloned().unwrap_or_default();
+        let floor = cursor
+            .create_time
+            .saturating_sub(overlap_seconds as i64)
+            .max(state.baseline_ts.saturating_sub(overlap_seconds as i64));
+        let (shards, _) =
+            match find_msg_shards(db, &live_names, &username, Some(floor), None).await {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!("{username}: {error}"));
+                    continue;
+                }
+            };
+        let is_group = chat_type == "group";
+        let group_nicknames = if is_group {
+            load_group_nicknames(db, &username).await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let remaining = limit.saturating_sub(messages.len());
+        let cap = remaining.saturating_add(1);
+        let mut chat_messages = Vec::new();
+        let mut chat_ok = true;
+        for shard in &shards {
+            let opened = match db.open_query_conn(&shard.rel_key).await {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", shard.rel_key));
+                    chat_ok = false;
+                    continue;
+                }
+            };
+            let Some((conn, _)) = opened else {
+                continue;
+            };
+            scanned_shards += 1;
+            let table = shard.table.clone();
+            let username_inner = username.clone();
+            let names_map = live_names.map.clone();
+            let group_nicknames_inner = group_nicknames.clone();
+            let queried = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+                let mut rows = query_sync_messages_conn(
+                    &conn,
+                    &table,
+                    &username_inner,
+                    is_group,
+                    &names_map,
+                    &group_nicknames_inner,
+                    floor,
+                    Some(cursor.create_time),
+                    None,
+                    cap,
+                )?;
+                rows.extend(query_sync_messages_conn(
+                    &conn,
+                    &table,
+                    &username_inner,
+                    is_group,
+                    &names_map,
+                    &group_nicknames_inner,
+                    floor,
+                    None,
+                    Some((cursor.create_time, cursor.local_id)),
+                    cap,
+                )?);
+                Ok(rows)
+            })
+            .await;
+
+            match queried {
+                Ok(Ok(rows)) => chat_messages.extend(rows),
+                Ok(Err(error)) => {
+                    errors.push(format!("{}: {error}", shard.rel_key));
+                    chat_ok = false;
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {error}", shard.rel_key));
+                    chat_ok = false;
+                }
+            }
+        }
+
+        let mut seen_chat_ids = HashSet::new();
+        chat_messages.retain(|message| {
+            let message_id = sync_message_id(&username, message);
+            !state.recent.contains_key(&message_id) && seen_chat_ids.insert(message_id)
+        });
+        for message in &mut chat_messages {
+            let message_id = sync_message_id(&username, message);
+            if let Some(obj) = message.as_object_mut() {
+                obj.insert("message_id".into(), Value::String(message_id));
+            }
+        }
+        chat_messages.sort_by(|left, right| {
+            left.get("timestamp")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .cmp(
+                    &right
+                        .get("timestamp")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                )
+                .then_with(|| {
+                    left.get("local_id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .cmp(
+                            &right
+                                .get("local_id")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                        )
+                })
+        });
+
+        let room = limit.saturating_sub(messages.len());
+        let take = room.min(chat_messages.len());
+        if take < chat_messages.len() {
+            has_more = true;
+        }
+        let mut next_cursor = cursor.clone();
+        for message in chat_messages.into_iter().take(take) {
+            let timestamp = message
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            advance_sync_cursor(&mut next_cursor, &message);
+            if let Some(message_id) = message.get("message_id").and_then(Value::as_str) {
+                state
+                    .recent
+                    .insert(message_id.to_string(), timestamp);
+            }
+            messages.push(message);
+        }
+        if chat_ok {
+            state.chats.insert(username, next_cursor);
+        }
+    }
+
+    let recent_floor = now.saturating_sub((overlap_seconds as i64).saturating_mul(2));
+    state.recent.retain(|_, timestamp| *timestamp >= recent_floor);
+    messages.sort_by(|left, right| {
+        left.get("timestamp")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .cmp(
+                &right
+                    .get("timestamp")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+            .then_with(|| {
+                left.get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(
+                        right
+                            .get("username")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+            })
+    });
+
+    let complete = errors.is_empty() && unknown_tables.is_empty() && !has_more;
+    let unknown_shards = current_unknown_shards(db, &live_names);
+    let mode = if is_baseline {
+        "baseline"
+    } else if audit_due {
+        "audit"
+    } else {
+        "incremental"
+    };
+    let new_state = serde_json::to_value(&state)?;
+    Ok(json!({
+        "count": messages.len(),
+        "messages": messages,
+        "catalog_changes": catalog_changes,
+        "baseline": is_baseline,
+        "complete": complete,
+        "has_more": has_more,
+        "new_state": new_state,
+        "meta": {
+            "mode": mode,
+            "complete": complete,
+            "has_more": has_more,
+            "scanned_chats": scanned_chats,
+            "scanned_shards": scanned_shards,
+            "audited_shards": audited_shards,
+            "audit_calls": state.audit_calls,
+            "overlap_seconds": overlap_seconds,
+            "contact_count": live_names.map.len(),
+            "catalog_count": state.catalog.len(),
+            "unknown_tables": unknown_tables,
+            "unknown_shards": unknown_shards,
+            "errors": errors,
+            "with_meta": with_meta,
+            "debug_source": debug_source,
+        }
+    }))
+}
+
+#[cfg(test)]
+mod new_message_discovery_tests {
+    use super::{
+        advance_sync_cursor, build_next_message_state, changed_message_users,
+        query_sync_messages_conn, shard_settled, sync_catalog_changes,
+        sync_chat_allowed, sync_message_id,
+    };
+    use crate::ipc::{MessageSyncCatalogEntry, MessageSyncCursor};
+    use rusqlite::Connection;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn message_sync_filters_chat_types() {
+        assert!(sync_chat_allowed("group", &[]));
+        assert!(sync_chat_allowed("group", &["all".to_string()]));
+        assert!(sync_chat_allowed(
+            "group",
+            &["private".to_string(), "group".to_string()]
+        ));
+        assert!(!sync_chat_allowed(
+            "official_account",
+            &["private".to_string(), "group".to_string()]
+        ));
+    }
+
+    #[test]
+    fn message_sync_id_and_cursor_are_stable() {
+        let message = json!({
+            "timestamp": 1_700_000_000_i64,
+            "local_id": 12_i64,
+            "server_id": 99_i64,
+        });
+        let first = sync_message_id("123@chatroom", &message);
+        assert_eq!(first, sync_message_id("123@chatroom", &message));
+        assert_ne!(first, sync_message_id("456@chatroom", &message));
+
+        let mut cursor = MessageSyncCursor {
+            create_time: 1_700_000_000,
+            local_id: 10,
+        };
+        assert!(advance_sync_cursor(&mut cursor, &message));
+        assert_eq!(cursor.local_id, 12);
+        assert!(!advance_sync_cursor(&mut cursor, &message));
+    }
+
+    #[test]
+    fn message_sync_reads_after_same_timestamp_cursor() {
+        let connection = Connection::open_in_memory().expect("open in-memory db");
+        connection
+            .execute_batch(
+                "CREATE TABLE Msg_test (
+                    local_id INTEGER,
+                    local_type INTEGER,
+                    create_time INTEGER,
+                    real_sender_id INTEGER,
+                    message_content BLOB,
+                    WCDB_CT_message_content INTEGER
+                );
+                INSERT INTO Msg_test VALUES (10, 1, 100, 1, 'same-time-old', 0);
+                INSERT INTO Msg_test VALUES (11, 1, 100, 1, 'same-time-new', 0);
+                INSERT INTO Msg_test VALUES (12, 1, 101, 1, 'later', 0);",
+            )
+            .unwrap();
+        let rows = query_sync_messages_conn(
+            &connection,
+            "Msg_test",
+            "123@chatroom",
+            true,
+            &HashMap::from([("123@chatroom".to_string(), "测试群".to_string())]),
+            &HashMap::new(),
+            90,
+            None,
+            Some((100, 10)),
+            10,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["local_id"].as_i64(), Some(11));
+        assert_eq!(rows[1]["local_id"].as_i64(), Some(12));
+        assert_eq!(rows[0]["username"].as_str(), Some("123@chatroom"));
+    }
+
+    #[test]
+    fn message_sync_catalog_reports_new_friend_group_and_rename() {
+        let previous = HashMap::from([(
+            "wxid_old".to_string(),
+            MessageSyncCatalogEntry {
+                display_name: "旧名字".to_string(),
+                chat_type: "private".to_string(),
+            },
+        )]);
+        let current = HashMap::from([
+            (
+                "wxid_old".to_string(),
+                MessageSyncCatalogEntry {
+                    display_name: "新名字".to_string(),
+                    chat_type: "private".to_string(),
+                },
+            ),
+            (
+                "wxid_new".to_string(),
+                MessageSyncCatalogEntry {
+                    display_name: "新好友".to_string(),
+                    chat_type: "private".to_string(),
+                },
+            ),
+            (
+                "999@chatroom".to_string(),
+                MessageSyncCatalogEntry {
+                    display_name: "新群".to_string(),
+                    chat_type: "group".to_string(),
+                },
+            ),
+        ]);
+        let changes = sync_catalog_changes(&previous, &current);
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().any(|change| {
+            change["kind"] == "renamed" && change["username"] == "wxid_old"
+        }));
+        assert!(changes.iter().any(|change| {
+            change["kind"] == "added"
+                && change["username"] == "wxid_new"
+                && change["chat_type"] == "private"
+        }));
+        assert!(changes.iter().any(|change| {
+            change["kind"] == "added"
+                && change["username"] == "999@chatroom"
+                && change["chat_type"] == "group"
+        }));
+    }
+
+    #[test]
+    fn changed_message_table_is_discovered_without_session_timestamp_progress() {
+        let username = "123@chatroom";
+        let hash = format!("{:x}", md5::compute(username.as_bytes()));
+        let connection = Connection::open_in_memory().expect("open in-memory db");
+        connection
+            .execute(
+                &format!(
+                    "CREATE TABLE Msg_{} (
+                        local_id INTEGER,
+                        create_time INTEGER
+                    )",
+                    hash
+                ),
+                [],
+            )
+            .expect("create message table");
+        connection
+            .execute(&format!("INSERT INTO Msg_{} VALUES (1, 200)", hash), [])
+            .expect("insert message");
+
+        let hash_to_username = HashMap::from([(hash, username.to_string())]);
+        let state = HashMap::from([(username.to_string(), 100_i64)]);
+        let changed = changed_message_users(&connection, &hash_to_username, &state, 0)
+            .expect("discover changed message table");
+
+        assert_eq!(changed, vec![(username.to_string(), 100)]);
+    }
+
+    #[test]
+    fn unchanged_message_table_is_not_rediscovered() {
+        let username = "wxid_test";
+        let hash = format!("{:x}", md5::compute(username.as_bytes()));
+        let connection = Connection::open_in_memory().expect("open in-memory db");
+        connection
+            .execute(
+                &format!(
+                    "CREATE TABLE Msg_{} (
+                        local_id INTEGER,
+                        create_time INTEGER
+                    )",
+                    hash
+                ),
+                [],
+            )
+            .expect("create message table");
+        connection
+            .execute(&format!("INSERT INTO Msg_{} VALUES (1, 200)", hash), [])
+            .expect("insert message");
+
+        let hash_to_username = HashMap::from([(hash, username.to_string())]);
+        let state = HashMap::from([(username.to_string(), 200_i64)]);
+        let changed = changed_message_users(&connection, &hash_to_username, &state, 0)
+            .expect("scan message table");
+
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn message_state_never_regresses_to_stale_session_timestamp() {
+        let previous = HashMap::from([("123@chatroom".to_string(), 200_i64)]);
+        let stale_sessions = HashMap::from([("123@chatroom".to_string(), 100_i64)]);
+        let next =
+            build_next_message_state(&previous, &stale_sessions, &HashMap::new(), &HashMap::new());
+
+        assert_eq!(next.get("123@chatroom"), Some(&200));
+    }
+
+    #[test]
+    fn recently_changed_shard_waits_for_commit_settle_window() {
+        let now = 1_800_000_000_000_000_000_u64;
+        assert!(!shard_settled(now - 500_000_000, now, 2_000_000_000));
+        assert!(shard_settled(now - 2_000_000_000, now, 2_000_000_000));
+    }
 }
 
 /// 查询收藏内容（favorite/favorite.db 的 fav_db_item 表）
@@ -4195,7 +5559,7 @@ pub async fn q_sns_notifications(
     let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
 
     let path2 = path.clone();
-    type Row = (i64, i64, i64, i64, String, String, String);
+    type Row = (i64, i64, i64, i64, String, String, String, String, String);
     let rows: Vec<Row> = tokio::task::spawn_blocking(move || {
         let conn = Connection::open(&path2)?;
         let mut clauses: Vec<&str> = Vec::new();
@@ -4217,7 +5581,9 @@ pub async fn q_sns_notifications(
             format!("WHERE {}", clauses.join(" AND "))
         };
         let sql = format!(
-            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content
+            "SELECT local_id, create_time, type, feed_id,
+                    from_username, from_nickname, content,
+                    to_username, to_nickname
              FROM SnsMessage_tmp3 {} ORDER BY create_time DESC LIMIT ?",
             where_clause
         );
@@ -4235,6 +5601,8 @@ pub async fn q_sns_notifications(
                     row.get::<_, String>(4).unwrap_or_default(),
                     row.get::<_, String>(5).unwrap_or_default(),
                     row.get::<_, String>(6).unwrap_or_default(),
+                    row.get::<_, String>(7).unwrap_or_default(),
+                    row.get::<_, String>(8).unwrap_or_default(),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4291,7 +5659,7 @@ pub async fn q_sns_notifications(
     .await??;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (_local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
+    for (_local_id, ct, _typ, fid, from_u, from_nick, content, to_u, to_nick) in rows {
         let kind = if content.trim().is_empty() {
             "like"
         } else {
@@ -4301,6 +5669,13 @@ pub async fn q_sns_notifications(
             from_nick.clone()
         } else {
             names.display(&from_u)
+        };
+        let to_display = if !to_nick.is_empty() {
+            to_nick.clone()
+        } else if !to_u.is_empty() {
+            names.display(&to_u)
+        } else {
+            String::new()
         };
         let (feed_author_u, feed_preview) = feeds.get(&fid).cloned().unwrap_or_default();
         let feed_author_display = if feed_author_u.is_empty() {
@@ -4315,6 +5690,8 @@ pub async fn q_sns_notifications(
             "from_username": from_u,
             "from_nickname": display,
             "content": content,
+            "to_username": to_u,
+            "to_nickname": to_display,
             "feed_id": fid,
             "feed_author_username": feed_author_u,
             "feed_author": feed_author_display,
@@ -5030,7 +6407,7 @@ pub async fn q_biz_articles(
     Ok(json!({ "count": results.len(), "articles": results }))
 }
 
-// ─── 附件（当前先支持图片）查询与提取 ─────────────────────────────────
+// ─── 附件（图片 / 文件）查询与提取 ────────────────────────────────────
 //
 // 设计要点：
 // - `q_attachments` 只走 `Msg_<chat_md5>` 表，按 `local_type & 0xFFFFFFFF IN (...)` 过滤
@@ -5041,7 +6418,18 @@ pub async fn q_biz_articles(
 // - V2 image AES key 通过 `image_key::default_provider()` 拿（codex 后续填实现）。
 //   缺 key 时 V2 解码会返回明确错误，CLI 直接抛给用户。
 
-/// 列出某会话内的附件消息（当前仅 image）。返回每条的 `attachment_id`，
+struct AttachmentQueryRow {
+    local_id: i64,
+    local_type: i64,
+    timestamp: i64,
+    sender: String,
+    sender_username: String,
+    filename: Option<String>,
+    extension: Option<String>,
+    size_bytes: u64,
+}
+
+/// 列出某会话内的附件消息（当前支持 image/file）。返回每条的 `attachment_id`，
 /// 后续传给 `Extract` 才真正读 message_resource.db + 解密 .dat。
 pub async fn q_attachments(
     db: &DbCache,
@@ -5066,7 +6454,7 @@ pub async fn q_attachments(
     // 解析 kinds → 低 32 bit local_type 集合
     let kind_filters: Vec<(AttachmentKind, i64)> = parse_attachment_kinds(kinds.as_deref())?;
     if kind_filters.is_empty() {
-        anyhow::bail!("kinds 为空 — 当前至少传一种 image");
+        anyhow::bail!("kinds 为空 — 当前至少传一种 image/file");
     }
     let lo32_types: Vec<i64> = kind_filters.iter().map(|(_, t)| *t).collect();
     // local_type → AttachmentKind 反查（mask 完后定 kind）
@@ -5087,13 +6475,11 @@ pub async fn q_attachments(
         HashMap::new()
     };
 
-    let mut all_rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = Vec::new();
+    let mut all_rows: Vec<AttachmentQueryRow> = Vec::new();
     let mut shard_hits = 0usize;
-    // 元组：(local_id, local_type_lo32, create_time, real_sender_id, sender_label,
-    //        sender_username, ts_for_sort, db_idx)
     // sender_username 是稳定 wxid，用来让 sender_contact_display / sender_group_nickname
     // 落在 attachment row 上（消除"两个同名成员的图分不清谁发的"歧义）。
-    for (db_idx, shard) in shards.iter().enumerate() {
+    for (_db_idx, shard) in shards.iter().enumerate() {
         let rel = shard.rel_key.clone();
         let tname = shard.table.clone();
         let uname = username.clone();
@@ -5104,14 +6490,14 @@ pub async fn q_attachments(
         let since2 = since;
         let until2 = until;
         // per-DB 软上限避免巨群全量加载
-        let per_db_cap = (offset + limit).max(limit) * 2;
-        let db_idx2 = db_idx as i64;
-
+        let file_scan = lo32_types.contains(&49);
+        let per_db_cap = (offset + limit).max(limit)
+            * if file_scan { 20 } else { 2 };
         let Some((conn, _)) = db.open_query_conn(&rel).await? else {
             continue;
         };
 
-        let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> =
+        let rows: Vec<AttachmentQueryRow> =
             tokio::task::spawn_blocking(move || {
                 let id2u = load_id2u(&conn);
 
@@ -5148,7 +6534,7 @@ pub async fn q_attachments(
                 let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
                 let mut stmt = conn.prepare(&sql)?;
-                let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = stmt
+                let rows: Vec<AttachmentQueryRow> = stmt
                     .query_map(params_ref.as_slice(), |row| {
                         let local_id: i64 = row.get(0)?;
                         let raw_type: i64 = row.get(1)?;
@@ -5158,6 +6544,11 @@ pub async fn q_attachments(
                         let content_bytes = get_content_bytes(row, 4);
                         let ct: i64 = row.get::<_, i64>(5).unwrap_or(0);
                         let content = decompress_message(&content_bytes, ct);
+                        let file_meta = if lo32 == 49 {
+                            file_appmsg_metadata(&content)
+                        } else {
+                            None
+                        };
                         let (sender, sender_uname) = if is_group2 {
                             (
                                 sender_label(
@@ -5180,7 +6571,16 @@ pub async fn q_attachments(
                         } else {
                             (String::new(), String::new())
                         };
-                        Ok((local_id, lo32, ts, real_sender_id, sender, sender_uname, ts, db_idx2))
+                        Ok(AttachmentQueryRow {
+                            local_id,
+                            local_type: lo32,
+                            timestamp: ts,
+                            sender,
+                            sender_username: sender_uname,
+                            filename: file_meta.as_ref().map(|item| item.0.clone()),
+                            extension: file_meta.as_ref().map(|item| item.1.clone()),
+                            size_bytes: file_meta.as_ref().map(|item| item.2).unwrap_or(0),
+                        })
                     })?
                     .filter_map(|r| r.ok())
                     .collect();
@@ -5193,40 +6593,62 @@ pub async fn q_attachments(
         all_rows.extend(rows);
     }
 
-    // 全局按 ts DESC 排序后分页（ts_for_sort 在 tuple index 6）
-    all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));
+    // 全局按 ts DESC 排序后分页。
+    all_rows.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
     let paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit).collect();
 
     // 翻成 JSON
     let mut results: Vec<Value> = Vec::with_capacity(paged.len());
-    for (local_id, lo32, ts, _real_sender_id, sender, sender_uname, _ts2, _db_idx) in paged {
+    for row in paged {
+        if row.local_type == 49 && row.filename.is_none() {
+            // Type 49 also contains links, mini-programs and quoted messages.
+            // Only subtype 6 is a transferable file.
+            continue;
+        }
         let kind = type_to_kind
-            .get(&lo32)
+            .get(&row.local_type)
             .copied()
             .unwrap_or(AttachmentKind::Image); // 理论不会 fallthrough
         let id = AttachmentId {
             v: 1,
             chat: username.clone(),
-            local_id,
-            create_time: ts,
+            local_id: row.local_id,
+            create_time: row.timestamp,
             kind,
             db: None,
+            filename: row.filename.clone(),
+            extension: row.extension.clone(),
         };
         let id_str = id.encode()?;
 
-        let mut row = json!({
+        let mut result = json!({
             "attachment_id": id_str,
             "kind": kind.as_str(),
-            "type": fmt_type(lo32),
-            "local_id": local_id,
-            "timestamp": ts,
-            "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
+            "type": fmt_type(row.local_type),
+            "local_id": row.local_id,
+            "timestamp": row.timestamp,
+            "time": fmt_time(row.timestamp, "%Y-%m-%d %H:%M"),
         });
-        if is_group && !sender.is_empty() {
-            row["sender"] = Value::String(sender);
+        if is_group && !row.sender.is_empty() {
+            result["sender"] = Value::String(row.sender);
         }
-        add_sender_identity(&mut row, is_group, &sender_uname, &names.map, &group_nicknames);
-        results.push(row);
+        if let Some(name) = row.filename {
+            result["filename"] = Value::String(name);
+        }
+        if let Some(extension) = row.extension {
+            result["extension"] = Value::String(extension);
+        }
+        if row.size_bytes > 0 {
+            result["size_bytes"] = Value::Number(row.size_bytes.into());
+        }
+        add_sender_identity(
+            &mut result,
+            is_group,
+            &row.sender_username,
+            &names.map,
+            &group_nicknames,
+        );
+        results.push(result);
     }
     let unknown_shards = current_unknown_shards(db, names);
     let session_ts = session_last_timestamp(db, &username).await;
@@ -5262,6 +6684,7 @@ pub async fn q_extract(
 ) -> Result<Value> {
     use crate::attachment::{
         attachment_id::AttachmentId,
+        AttachmentKind,
         decoder::{self, V2KeyMaterial},
         image_key, resolver,
     };
@@ -5348,10 +6771,42 @@ pub async fn q_extract(
             None => V2KeyMaterial::default(),
         };
 
-        let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
+        let (decoded_data, format, decoder_name) =
+            if id_for_task.kind == AttachmentKind::File {
+                if dat_bytes.starts_with(&decoder::V2_MAGIC) {
+                    (
+                        decoder::v2::decode_bytes(&dat_bytes, v2_key)?,
+                        "",
+                        "v2",
+                    )
+                } else if dat_bytes.starts_with(&decoder::V1_MAGIC) {
+                    let fixed_key: [u8; 16] = *b"cfcd208495d565ef";
+                    (
+                        decoder::v2::decode_bytes(
+                            &dat_bytes,
+                            V2KeyMaterial {
+                                aes_key: Some(&fixed_key),
+                                xor_key: v2_key.xor_key,
+                            },
+                        )?,
+                        "",
+                        "v1_aes",
+                    )
+                } else {
+                    (dat_bytes.clone(), "", "raw")
+                }
+            } else {
+                let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
+                (decoded.data, decoded.format, decoded.decoder)
+            };
+        let format = if format.is_empty() {
+            detect_file_format(&decoded_data)
+        } else {
+            format
+        };
 
         // 写盘
-        std::fs::write(&output_path2, &decoded.data)
+        std::fs::write(&output_path2, &decoded_data)
             .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;
 
         // 注意：不要在这里塞 `ok: true`。dispatch 会用 Response::ok(v) 包一层，
@@ -5364,9 +6819,17 @@ pub async fn q_extract(
             "dat_path": resolved.dat_path.display().to_string(),
             "dat_size": resolved.size,
             "output": output_path2.display().to_string(),
-            "output_size": decoded.data.len(),
-            "format": decoded.format,
-            "decoder": decoded.decoder,
+            "filename": id_for_task.filename.clone().unwrap_or_else(|| {
+                resolved
+                    .dat_path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            }),
+            "output_size": decoded_data.len(),
+            "format": format,
+            "decoder": decoder_name,
         }))
     })
     .await??;
@@ -5375,7 +6838,7 @@ pub async fn q_extract(
 }
 
 /// 解析 `kinds` 参数到 `(AttachmentKind, lo32_local_type)` 列表。
-/// 当前只支持 image；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+/// 当前支持 image 和 file；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
 fn parse_attachment_kinds(
     kinds: Option<&[String]>,
 ) -> Result<Vec<(crate::attachment::AttachmentKind, i64)>> {
@@ -5389,12 +6852,13 @@ fn parse_attachment_kinds(
     for k in raw {
         let (kind, t): (AttachmentKind, i64) = match k.to_ascii_lowercase().as_str() {
             "image" | "img" => (AttachmentKind::Image, 3),
-            "voice" | "audio" | "video" | "file" => {
+            "file" => (AttachmentKind::File, 49),
+            "voice" | "audio" | "video" => {
                 anyhow::bail!(
-                    "当前只支持 image 提取；video/file/voice 的资源路径与 decoder 还没接通"
+                    "当前只支持 image/file 提取；video/voice 的资源路径与 decoder 还没接通"
                 )
             }
-            other => anyhow::bail!("未知附件类型：{}（当前仅支持 image）", other),
+            other => anyhow::bail!("未知附件类型：{}（当前支持 image/file）", other),
         };
         if seen.insert(kind.as_str()) {
             out.push((kind, t));

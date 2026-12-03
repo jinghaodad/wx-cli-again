@@ -132,6 +132,25 @@ wx unread --filter private,group
 wx new-messages
 wx new-messages --json          # JSON 输出，适合 agent 解析
 
+`new-messages` 同时以会话水位和 `message_N.db`（含 WAL）的 mtime 判断增量；
+`SessionTable.last_timestamp` 只是提示，不是唯一触发源。状态文件会保存
+`sessions` 与 `shards` 两组水位，升级旧状态时会先建立分片基线。mtime 仍是
+间接信号；需要可靠消费时使用下面的 `message-sync`。
+
+# 可靠增量：直接消息表、per-chat 游标、周期性全分片审计
+wx message-sync --json --filter private,group
+wx message-sync --json --include-recent --overlap-seconds 900
+wx message-sync --state ~/.wx-cli/bot-message-state.json --json
+
+`message-sync` 不依赖 `last_check.json`。它直接读取 `Msg_<md5>` 表，游标使用
+`(create_time, local_id)`，并对 overlap 范围执行对账。返回的 `message_id`
+是稳定的 at-least-once 去重键。
+
+首次运行建立 baseline；`--include-recent` 同时读取最近一个 overlap 窗口。
+新增好友和群聊会出现在 `catalog_changes`。每 10 轮自动审计全部消息分片，
+`--audit` 可强制审计。`meta.complete=false`、`meta.unknown_tables` 或
+`meta.errors` 非空时，不应把本轮当成完整快照，也不能据此确认“没有新消息”。
+
 # 聊天记录（支持昵称/备注名）
 wx history "张三"
 wx history "张三" -n 2000
@@ -145,7 +164,8 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 `history` / `search` / `export` 都支持 `-n` / `--limit` 指定返回条数。默认值只是为了避免一次输出过多，不是硬上限。
 
-`sessions` / `unread` / `history` / `new-messages` / `stats` 的输出都带 `chat_type` 字段，agent 可据此分流：
+`sessions` / `unread` / `history` / `new-messages` / `message-sync` / `stats`
+的输出都带 `chat_type` 字段，agent 可据此分流：
 
 | 取值 | 含义 | username 特征 |
 |------|------|--------------|
@@ -192,6 +212,11 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 `--type link` / `--type file` 会覆盖微信 appmsg 的链接、文件、合并聊天记录和引用消息等变体；`search --type link` 也会匹配解压并格式化后的引用原文。
 
+`history --json` 的语音消息会包含 `transcript`（微信内建转写）、`server_id`、
+`voice_duration_ms`、`voice_size_bytes` 和 `voice_format`。优先直接使用
+`transcript`；它只依赖消息库密钥。`wx media voice <server_id>` 导出的是 SILK
+本体，还需要对应的 `message/media_N.db` 密钥。
+
 ### 联系人与群组
 
 ```bash
@@ -234,7 +259,7 @@ wx sns-search "婚礼" --user "李四" --since 2023-01-01 -n 50
 
 **字段区分**：
 
-- `sns-notifications` 返回"通知"条目：`type`（`like`/`comment`）、`from_nickname`、`content`（评论正文，点赞为空）、`feed_preview` + `feed_author`（对应的原帖）
+- `sns-notifications` 返回"通知"条目：`type`（`like`/`comment`）、`from_nickname`、`to_nickname`（评论/回复目标）、`content`（评论正文，点赞为空）、`feed_id`、`feed_preview` + `feed_author`（对应的原帖）
 - `sns-feed` / `sns-search` 返回"帖子"条目：`author`、`content`（朋友圈正文）、`media`、`media_count`（图片/视频数）、`location`、`timestamp`；`media` 字段含每张图的 url/thumb/key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
 
 > 只保存你本地刷到过的朋友圈（微信 app 按需下载）。没刷到过的帖子不在本地，任何命令都拿不到。
@@ -287,6 +312,7 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 # 1) 先列出图片附件，拿到不透明的 attachment_id
 wx attachments "张三"
 wx attachments "AI群" --kind image -n 100
+wx attachments "AI群" --kind file -n 50
 wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
 
 # 2) 用 attachment_id 把单个资源解密写到指定路径
@@ -294,7 +320,7 @@ wx extract <attachment_id> -o ~/Desktop/photo.jpg
 wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。当前支持 `image` 和 `file`；文件行额外返回 `filename` / `extension` / `size_bytes`。
 
 Linux V2 图片 key 通过扫描 `wechat`/`weixin` 进程内存取得，调用 `wx extract` 的
 sidecar 必须具有 `CAP_SYS_PTRACE`。如果原图从未下载到本地 `.dat`，只能看到消息

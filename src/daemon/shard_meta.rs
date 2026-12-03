@@ -81,13 +81,16 @@ pub fn save(meta: &ShardMetaFile) {
 }
 
 pub fn source_mtime_ns(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|t| {
-            t.duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-        })
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    [path, wal_path.as_path()]
+        .into_iter()
+        .filter_map(|candidate| std::fs::metadata(candidate).ok())
+        .filter_map(|meta| meta.modified().ok())
+        .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .max()
         .unwrap_or(0)
 }
 
@@ -233,5 +236,33 @@ mod tests {
             Some(1_700_000_000),
             Some(1_700_000_050)
         ));
+    }
+
+    #[test]
+    fn source_mtime_tracks_wal_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "wx-cli-shard-meta-{}-{}.db",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&base, b"db").expect("write base db");
+        let before = source_mtime_ns(&base);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut wal_os = base.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal = PathBuf::from(wal_os);
+        std::fs::write(&wal, b"wal").expect("write wal");
+        let after = source_mtime_ns(&base);
+
+        let _ = std::fs::remove_file(&base);
+        let _ = std::fs::remove_file(&wal);
+        assert!(
+            after > before,
+            "WAL mtime must invalidate shard metadata: before={before} after={after}"
+        );
     }
 }

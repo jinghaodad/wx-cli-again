@@ -230,6 +230,7 @@ wx sessions                                      # 最近 20 个会话
 wx unread                                        # 有未读消息的会话
 wx unread --filter private,group                 # 只看真人未读（过滤公众号/折叠入口）
 wx new-messages                                  # 上次检查后的新消息（增量）
+wx message-sync                                  # 可靠增量：直接消息表 + 游标 + 审计
 wx history "张三"                                # 最近 50 条记录
 wx history "张三" -n 2000                        # 拉更多历史消息
 wx history "AI群" --since 2026-04-01 --until 2026-04-15
@@ -237,6 +238,36 @@ wx search "关键词"                               # 全库搜索
 wx search "关键词" -n 500                        # 放宽搜索结果条数
 wx search "会议" --in "工作群" --since 2026-01-01
 ```
+
+`new-messages` 不只依赖 `session.db` 的 `last_timestamp`。它会同时记录消息
+分片主文件和 WAL 的 mtime，在分片变化时直接检查对应的 `Msg_<md5>` 表；
+因此通常能在会话索引暂时不前进时发现消息。但 mtime 仍是间接信号，不能
+覆盖 WAL/会话索引不同步的所有情况；需要可靠消费时请使用 `message-sync`。
+
+需要长期运行或不能接受 `new-messages` 水位漏读时，使用 `message-sync`：
+
+```bash
+# 首次运行建立 baseline；之后默认只返回新消息
+wx message-sync --json --filter private,group
+
+# 初始 baseline 同时读取最近 15 分钟
+wx message-sync --json --include-recent --overlap-seconds 900
+
+# 指定独立状态文件，便于多个消费者隔离
+wx message-sync --state ~/.wx-cli/bot-message-state.json --json
+```
+
+`message-sync` 不读取 `last_check.json`。它为每个已发现会话保存
+`(create_time, local_id)` 游标，直接查询对应的 `Msg_<md5>` 表；会话索引只是
+发现提示，不再是消息存在的唯一依据。每次返回稳定 `message_id`，语义为
+at-least-once，消费者应按 `message_id` 去重。
+
+聊天目录由 `contact.db`、`chat_room`、`session.db`、已有游标和显式 `--chat`
+合并生成，因此新增好友和新增群聊会以 `catalog_changes` 返回。每 10 轮会执行
+一次全分片审计；`--audit` 可强制立即审计。未映射的 `Msg_<md5>` 会出现在
+`meta.unknown_tables`，此时 `complete=false`，不能把本轮视为完整快照。
+
+详见 [message-sync](docs/message-sync.md)。
 
 `history` / `search` / `export` 都支持 `-n` / `--limit` 指定条数。默认值只是为了避免一次性输出过多消息，不是硬上限。
 
@@ -252,7 +283,8 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 解析不到 wxid 时（id2u 没命中且老格式 `wxid_xxx:\n...` 前缀也不存在）这三字段不会输出，避免伪造空字段污染下游过滤。
 
-`history` / `search` / `sessions` / `unread` / `new-messages` / `stats` / `attachments` 现在都会附带 `meta`：
+`history` / `search` / `sessions` / `unread` / `new-messages` / `message-sync` /
+`stats` / `attachments` 现在都会附带 `meta`：
 
 - `status`: `ok` / `possibly_stale` / `possibly_stale_unknown_shards` / `windowed`
 - `unknown_shards`: 磁盘上存在、但 daemon 当前没有 key 的 `message_N.db` 分片；非空时应先跑 `sudo wx key extract --hook-seconds 90`
@@ -270,6 +302,18 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 `--type link` / `--type file` 会包含微信 appmsg 里的链接、文件、合并聊天记录和引用消息等变体；搜索时也会匹配解压后可见的引用原文。
 
+语音消息在 `history --json` 中除 `type=语音` / `type_id=voice` 外，还会从
+`packed_info_data` 读取微信内建转写，返回：
+
+- `server_id`：用于 `wx media voice <server_id>` 定位语音文件
+- `voice_duration_ms`：语音时长（毫秒）
+- `voice_size_bytes`：语音载荷大小
+- `voice_format`：微信语音格式编号
+- `transcript`：微信自带“转文字”结果；未转写或没有结果时不输出
+
+`transcript` 与语音文件本体互相独立。读取转写只需要 `message_N.db` 密钥；
+导出 SILK 本体还需要对应的 `message/media_N.db` 密钥。
+
 ### 朋友圈（SNS）
 
 三个独立命令，区分"通知"和"帖子"：
@@ -286,7 +330,7 @@ wx sns-search "关键词"                           # 全文搜索朋友圈正�
 wx sns-search "婚礼" --user "李四" --since 2023-01-01
 ```
 
-- **sns-notifications** 返回互动通知：`type`（`like`/`comment`）、`from_nickname`、`content`（评论正文）、`feed_preview` + `feed_author`（对应原帖）
+- **sns-notifications** 返回互动通知：`type`（`like`/`comment`）、`from_nickname`、`to_nickname`（评论/回复目标）、`content`（评论正文）、`feed_id`、`feed_preview` + `feed_author`（对应原帖）
 - **sns-feed** / **sns-search** 返回朋友圈帖子：`author`、`content`（正文）、`media`、`media_count`、`location`、`timestamp`；`media` 字段含每张图的 url/thumb/key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
 
 朋友圈数据只覆盖你本地刷到过的帖子（微信 app 按需下载）。
@@ -314,6 +358,7 @@ wx biz-articles --json | jq '.[].url'             # 下游消费 URL
 # 1) 列出会话里的图片附件，先拿到不透明的 attachment_id
 wx attachments "张三"
 wx attachments "AI群" --kind image -n 100
+wx attachments "AI群" --kind file -n 50
 wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
 
 # 2) 把单个 attachment_id 解密写出去（扩展名建议保留 .jpg / .mp4 等）
@@ -321,7 +366,7 @@ wx extract <attachment_id> -o ~/Desktop/photo.jpg
 wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`（语义同 `history` / `search` / `new-messages`：`sender_username` 是 wxid，用于两个同名成员之间的稳定区分；解析不到 wxid 时这三字段不输出）。当前 `kind` 固定为 `image`；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`（语义同 `history` / `search` / `new-messages`：`sender_username` 是 wxid，用于两个同名成员之间的稳定区分；解析不到 wxid 时这三字段不输出）。当前支持 `--kind image` 和 `--kind file`；文件行额外返回 `filename` / `extension` / `size_bytes`。
 
 `extract` 输出报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `wx message-sync` with per-chat `(create_time, local_id)` cursors, stable
+  message IDs, direct message-table reads, overlap reconciliation and periodic
+  full-shard audits.
+- Friend and group catalog discovery from contacts, group metadata, sessions
+  and explicit chat filters.
+- `catalog_changes`, completeness, unmapped-table and unknown-shard metadata for
+  reliable downstream consumption.
+- Reliability design, migration notes and validation evidence for the new
+  synchronization interface.
+
 ## 0.7.1 - 2026-11-28
 
 ### Fixed

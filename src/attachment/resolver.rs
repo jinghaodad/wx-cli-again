@@ -216,6 +216,99 @@ fn pick_best_in_img_dir(img_dir: &Path, file_md5: &str) -> Option<PathBuf> {
     None
 }
 
+fn walk_for_md5(root: &Path, file_md5: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !root.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            directories.push(path);
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.starts_with(file_md5) || name.contains(file_md5) {
+            return Some(path);
+        }
+    }
+    directories.sort();
+    for directory in directories {
+        if let Some(path) = walk_for_md5(&directory, file_md5, depth - 1) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn walk_for_filename(root: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || filename.is_empty() || !root.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            directories.push(path);
+            continue;
+        }
+        if path.file_name().and_then(|value| value.to_str()) == Some(filename) {
+            return Some(path);
+        }
+    }
+    directories.sort();
+    for directory in directories {
+        if let Some(path) = walk_for_filename(&directory, filename, depth - 1) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_file_path(
+    attach_root: &Path,
+    chat: &str,
+    file_md5: &str,
+    create_time: i64,
+    filename: Option<&str>,
+) -> Option<PathBuf> {
+    let chat_hash = format!("{:x}", md5::compute(chat.as_bytes()));
+    let chat_dir = attach_root.join(&chat_hash);
+    if !file_md5.is_empty() {
+        for ym in three_month_candidates(create_time) {
+            let file_dir = chat_dir.join(ym).join("File");
+            if let Some(path) = walk_for_md5(&file_dir, file_md5, 2) {
+                return Some(path);
+            }
+        }
+        if let Some(path) = walk_for_md5(&chat_dir, file_md5, 6) {
+            return Some(path);
+        }
+    }
+    // Some WeChat builds place received documents under msg/file rather than
+    // msg/attach/<chat-hash>. Search the sibling directory as a fallback.
+    if let Some(msg_root) = attach_root.parent() {
+        let file_root = msg_root.join("file");
+        if !file_md5.is_empty() {
+            if let Some(path) = walk_for_md5(&file_root, file_md5, 6) {
+                return Some(path);
+            }
+        }
+        if let Some(filename) = filename {
+            if let Some(path) = walk_for_filename(&file_root, filename, 6) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn three_month_candidates(unix_ts: i64) -> Vec<String> {
     use chrono::{Datelike, Duration};
     let dt = match chrono::Local.timestamp_opt(unix_ts, 0).single() {
@@ -252,35 +345,47 @@ pub fn resolve_blocking(
         super::AttachmentKind::File => 49,
     };
 
-    let meta = lookup_md5_blocking(
+    let metadata = lookup_md5_blocking(
         resource_db_path,
         &id.chat,
         id.local_id,
         id.create_time,
         lo32_type,
-    )?
-        .ok_or_else(|| {
-            anyhow!(
-                "message_resource.db 中找不到 chat={} local_id={} type={} 的资源行（可能是非附件消息或资源库未同步）",
-                id.chat,
-                id.local_id,
-                lo32_type
-            )
-        })?;
+    )?;
+    let md5 = metadata
+        .map(|item| item.md5)
+        .unwrap_or_default();
+    if md5.is_empty() && id.kind != super::AttachmentKind::File {
+        return Err(anyhow!(
+            "message_resource.db 中找不到 chat={} local_id={} type={} 的资源行（可能是非附件消息或资源库未同步）",
+            id.chat,
+            id.local_id,
+            lo32_type
+        ));
+    }
 
-    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time).ok_or_else(
-        || {
+    let path = if id.kind == super::AttachmentKind::File {
+        find_file_path(
+            attach_root,
+            &id.chat,
+            &md5,
+            id.create_time,
+            id.filename.as_deref(),
+        )
+    } else {
+        find_dat_file(attach_root, &id.chat, &md5, id.create_time)
+    }
+    .ok_or_else(|| {
             anyhow!(
-                "找不到本地 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载该附件，或附件已被清理",
-                meta.md5,
+                "找不到本地附件（md5={} chat={} create_time={}）— 微信可能尚未下载该附件，或附件已被清理",
+                md5,
                 id.chat,
                 id.create_time
             )
-        },
-    )?;
-    let size = std::fs::metadata(&dat_path).map(|m| m.len()).unwrap_or(0);
+        })?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
-    Ok(ResolvedAttachment { id: id.clone(), md5: meta.md5, dat_path, size })
+    Ok(ResolvedAttachment { id: id.clone(), md5, dat_path: path, size })
 }
 
 #[cfg(test)]
@@ -424,6 +529,78 @@ mod tests {
             pick_best_in_img_dir(&img, md5).unwrap().file_name().unwrap(),
             format!("{}.dat", md5).as_str()
         );
+    }
+
+    #[test]
+    fn find_file_path_accepts_md5_named_document() {
+        let tmp = tempdir_for_test();
+        let attach_root = tmp.join("msg").join("attach");
+        let chat = "room@chatroom";
+        let md5 = "deadbeefcafebabe1234567890abcdef";
+        let ts = chrono::Local
+            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        let ym = three_month_candidates(ts)[1].clone();
+        let chat_hash = format!("{:x}", md5::compute(chat.as_bytes()));
+        let file_dir = attach_root.join(chat_hash).join(ym).join("File");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        let path = file_dir.join(format!("{}.pdf", md5));
+        std::fs::write(&path, b"%PDF-test").unwrap();
+
+        assert_eq!(
+            find_file_path(&attach_root, chat, md5, ts, Some("攻略.pdf")),
+            Some(path)
+        );
+    }
+
+    #[test]
+    fn resolve_file_falls_back_to_original_filename_without_resource_row() {
+        let tmp = tempdir_for_test();
+        let attach_root = tmp.join("msg").join("attach");
+        let file_root = tmp.join("msg").join("file").join("2026-12");
+        std::fs::create_dir_all(&file_root).unwrap();
+        let document = file_root.join("路线计划.docx");
+        std::fs::write(&document, b"PK\x03\x04test").unwrap();
+
+        let db_path = tmp.join("message_resource.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("CREATE TABLE ChatName2Id (user_name TEXT)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO ChatName2Id (rowid, user_name) VALUES (1, 'filehelper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE MessageResourceInfo (
+                chat_id INTEGER,
+                message_local_id INTEGER,
+                message_local_type INTEGER,
+                message_create_time INTEGER,
+                packed_info BLOB
+            )",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let id = AttachmentId {
+            v: 1,
+            chat: "filehelper".to_string(),
+            local_id: 21,
+            create_time: chrono::Local
+                .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+                .unwrap()
+                .timestamp(),
+            kind: super::super::AttachmentKind::File,
+            db: None,
+            filename: Some("路线计划.docx".to_string()),
+            extension: Some("docx".to_string()),
+        };
+        let resolved = resolve_blocking(&id, &db_path, &attach_root).unwrap();
+        assert_eq!(resolved.dat_path, document);
+        assert!(resolved.md5.is_empty());
     }
 
     fn tempdir_for_test() -> PathBuf {

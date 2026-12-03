@@ -67,6 +67,12 @@ pub struct AttachmentId {
     /// 缺省时 resolver 会按 `find_msg_tables` 逻辑全量扫
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<u8>,
+    /// Original display filename for document attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Original extension without a leading dot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 
 impl AttachmentId {
@@ -101,6 +107,8 @@ mod tests {
             create_time: 1_715_678_901,
             kind: AttachmentKind::Image,
             db: None,
+            filename: None,
+            extension: None,
         };
         let s = id.encode().unwrap();
         let back = AttachmentId::decode(&s).unwrap();
@@ -120,6 +128,8 @@ mod tests {
             create_time: 1,
             kind: AttachmentKind::Image,
             db: Some(2),
+            filename: None,
+            extension: None,
         };
         let s = id.encode().unwrap();
         assert!(!s.contains('=')); // base64url no-pad
@@ -146,6 +156,8 @@ mod tests {
             create_time: 0,
             kind: AttachmentKind::Image,
             db: None,
+            filename: None,
+            extension: None,
         };
         let s = id.encode().unwrap();
         assert!(AttachmentId::decode(&s).is_err());

@@ -8,7 +8,7 @@ use super::transport;
 ///
 /// daemon 端：解析 `attachment_id` → 查 `message_resource.db` 拿 file md5 →
 /// 在 `<wxchat_base>/msg/attach/...` 找 .dat → 按 magic 分发到 v1/v2 解码器 →
-/// 写出真实图片/文件。
+/// 写出真实图片或文件。
 pub fn cmd_extract(
     attachment_id: String,
     output: String,

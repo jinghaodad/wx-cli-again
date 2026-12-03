@@ -21,6 +21,16 @@ use super::{detect_image_format, DecodedImage, V2KeyMaterial, V1_MAGIC, V2_MAGIC
 const HEADER_SIZE: usize = 15;
 
 pub fn decode(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<DecodedImage> {
+    let out = decode_bytes(file_bytes, key)?;
+    let format = detect_image_format(&out);
+    if format == "bin" {
+        bail!("V2 .dat: AES 解密成功但产物 magic 不识别（key 可能错）");
+    }
+    Ok(DecodedImage { data: out, format, decoder: "v2" })
+}
+
+/// Decrypt a V1/V2 payload without requiring the plaintext to be an image.
+pub fn decode_bytes(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<Vec<u8>> {
     if file_bytes.len() < HEADER_SIZE {
         bail!("V2 .dat: 文件过短（{} < {} 字节）", file_bytes.len(), HEADER_SIZE);
     }
@@ -74,11 +84,7 @@ pub fn decode(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<DecodedImage>
     out.extend_from_slice(raw_data);
     out.extend_from_slice(&xor_data);
 
-    let format = detect_image_format(&out);
-    if format == "bin" {
-        bail!("V2 .dat: AES 解密成功但产物 magic 不识别（key 可能错）");
-    }
-    Ok(DecodedImage { data: out, format, decoder: "v2" })
+    Ok(out)
 }
 
 /// AES-128-ECB 解密 + PKCS7 unpad。失败时返回 `Err`，不返回半结果。

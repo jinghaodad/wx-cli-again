@@ -12,6 +12,7 @@ pub(crate) mod init;
 pub mod key_cmd;
 pub mod media;
 pub mod members;
+pub mod message_sync;
 pub mod new_messages;
 pub mod output;
 pub mod search;
@@ -186,6 +187,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 可靠地增量读取消息（直接读取消息表，并跟踪新增联系人/群）
+    MessageSync {
+        /// 同步状态文件。首次运行会建立 baseline。
+        #[arg(long)]
+        state: Option<String>,
+        /// 额外固定监控的会话（显示名或 username，可重复）
+        #[arg(long = "chat", value_name = "CHAT")]
+        chats: Vec<String>,
+        /// 会话类型过滤：private / group / official / folded / all
+        #[arg(long, value_delimiter = ',',
+              value_parser = ["all", "private", "group", "official", "folded"])]
+        filter: Vec<String>,
+        /// 单轮最多返回消息数
+        #[arg(short = 'n', long, default_value = "200")]
+        limit: usize,
+        /// 对账窗口，用于找回迟到持久化的消息
+        #[arg(long, default_value = "900")]
+        overlap_seconds: u64,
+        /// 首次 baseline 时也读取最近 overlap 窗口
+        #[arg(long)]
+        include_recent: bool,
+        /// 强制执行全部分片审计
+        #[arg(long)]
+        audit: bool,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
     /// 聊天统计分析
     Stats {
         /// 聊天对象名称（支持模糊匹配）
@@ -302,13 +331,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 列出某会话的图片附件，返回不透明 attachment_id
+    /// 列出某会话的图片/文件附件，返回不透明 attachment_id
     Attachments {
         /// 会话名称（联系人显示名 / wxid / @chatroom username 都可以）
         chat: String,
-        /// 类型（当前仅支持 image）
+        /// 类型（image / file，可重复）
         #[arg(long = "kind", value_name = "KIND",
-              value_parser = ["image", "img"])]
+              value_parser = ["image", "img", "file"])]
         kinds: Vec<String>,
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
@@ -561,6 +590,29 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Members { chat, json } => members::cmd_members(chat, json),
         Commands::NewMessages { limit, json } => new_messages::cmd_new_messages(
             limit,
+            OutputOpts {
+                json,
+                with_meta: base_with_meta,
+                debug_source: base_debug_source,
+            },
+        ),
+        Commands::MessageSync {
+            state,
+            chats,
+            filter,
+            limit,
+            overlap_seconds,
+            include_recent,
+            audit,
+            json,
+        } => message_sync::cmd_message_sync(
+            state,
+            chats,
+            filter,
+            limit,
+            overlap_seconds,
+            include_recent,
+            audit,
             OutputOpts {
                 json,
                 with_meta: base_with_meta,
